@@ -53,7 +53,11 @@ cfg.plan.dtSim    = 0.01;           % plant integration step [s]
 %% Gazebo / PX4: live landing server (landing_server.m) -------------------
 cfg.landing.rate         = 10;      % replanning rate [Hz]
 cfg.landing.N            = 8;       % collocation intervals (real-time)
-cfg.landing.targetHeight = 0.5;     % rendezvous point above the pad [m]
+cfg.landing.targetHeight = 1.0;     % rendezvous point above the pad [m]. = drone_mission
+                                    % final_align_height: the trajectory already ends where the
+                                    % drone aligns on the (small) tag before PX4 Land, so it does not
+                                    % climb 0.5 -> 1.0 m at the end (0.5 m was at the small tag's
+                                    % minimum detection range)
 cfg.landing.ugvSpeed     = 0.5;     % fallback UGV speed if no controller_selector seen [m/s]
                                     % (normally from cfg.est.ugvSpeed by Nav2 controller)
 cfg.landing.speedWindow  = 0.5;     % UGV speed measured over this window from odometry [s];
@@ -77,7 +81,8 @@ cfg.landing.dirCheckSpeed = 0.2;    % [m/s]
 % (/landing/ugv_stop, map, base_link), then stops planning and only publishes
 % the tag-measured pad (/landing/pad). drone_mission stops the UGV, aligns
 % the drone over the pad, lands with PX4 Land and releases the UGV.
-cfg.landing.finalDistance = 1.0;    % [m]
+cfg.landing.finalDistance = 1.5;    % [m] drone-pad; = targetHeight + 0.5 (final starts ~0.5 m
+                                    % before the rendezvous point, as with 0.5 / 1.0 before)
 % Synchronised stop: the final plan's target brakes at finalDecel to a stop
 % (ugv.BrakingPath), so its terminal velocity is 0 and its end is the stop
 % point. /landing/ugv_brake [t0 v0 a] lets drone_mission command the UGV
