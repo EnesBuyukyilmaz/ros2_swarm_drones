@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sdf version='1.9'>
+  <model name='x500_gimbal'>
+    <include merge='true'>
+      <uri>model://x500</uri>
+    </include>
+    <include merge='true'>
+      <uri>model://gimbal</uri>
+      <pose>0 0 0.26 0 0 3.14</pose>
+    </include>
+    <joint name="GimbalAttachJoint" type="fixed">
+      <parent>base_link</parent>
+      <child>cgo3_mount_link</child>
+    </joint>
+    <!-- Mesafe sensorleri (suru alcalmasinda engel/agac): dar koni (+-3 derece, 3 isin), 10 Hz, 0.3-40 m.
+         mesafe_asagi dumduz asagi, mesafe_ileri 45 derece ileri-asagi, mesafe_yatay 360 derece yatay halka,
+         mesafe_yukari dumduz yukari. ROS: /uav_<k>/mesafe/{asagi,ileri,yatay,yukari} (suru_kamera.launch.py
+         kopruler); formation_agent ve drone_mission engel kurallari: move_drone include/move_drone/engel.hpp -->
+    <link name="mesafe_link">
+      <pose>0.15 0 -0.05 0 0 0</pose>
+      <inertial><mass>0.005</mass><inertia><ixx>1e-6</ixx><iyy>1e-6</iyy><izz>1e-6</izz>
+        <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+      <sensor name="mesafe_asagi" type="gpu_lidar">
+        <pose>0 0 0 0 1.5707963 0</pose>
+        <update_rate>10</update_rate>
+        <always_on>1</always_on>
+        <visualize>false</visualize>
+        <lidar>
+          <scan><horizontal><samples>3</samples><resolution>1</resolution>
+            <min_angle>-0.05</min_angle><max_angle>0.05</max_angle></horizontal></scan>
+          <range><min>0.3</min><max>40</max><resolution>0.01</resolution></range>
+        </lidar>
+      </sensor>
+      <sensor name="mesafe_ileri" type="gpu_lidar">
+        <pose>0 0 0 0 0.7853982 0</pose>
+        <update_rate>10</update_rate>
+        <always_on>1</always_on>
+        <visualize>false</visualize>
+        <lidar>
+          <scan><horizontal><samples>3</samples><resolution>1</resolution>
+            <min_angle>-0.05</min_angle><max_angle>0.05</max_angle></horizontal></scan>
+          <range><min>0.3</min><max>40</max><resolution>0.01</resolution></range>
+        </lidar>
+      </sensor>
+      <!-- yatay halka: 360 derece, 15 derecede bir 24 isin x 3 katman (-11.5, 0, +11.5 derece); 5 Hz.
+           min 1 m: drone'un kendi kollari / pervaneleri (sensor govdenin 0.15 m onunde) gorulmesin -->
+      <sensor name="mesafe_yatay" type="gpu_lidar">
+        <pose>0 0 0 0 0 0</pose>
+        <update_rate>5</update_rate>
+        <always_on>1</always_on>
+        <visualize>false</visualize>
+        <lidar>
+          <scan>
+            <horizontal><samples>24</samples><resolution>1</resolution>
+              <min_angle>-3.1415927</min_angle><max_angle>2.8797933</max_angle></horizontal>
+            <vertical><samples>3</samples><resolution>1</resolution>
+              <min_angle>-0.2</min_angle><max_angle>0.2</max_angle></vertical>
+          </scan>
+          <range><min>1.0</min><max>30</max><resolution>0.01</resolution></range>
+        </lidar>
+      </sensor>
+      <sensor name="mesafe_yukari" type="gpu_lidar">
+        <pose>0 0 0 0 -1.5707963 0</pose>
+        <update_rate>5</update_rate>
+        <always_on>1</always_on>
+        <visualize>false</visualize>
+        <lidar>
+          <scan><horizontal><samples>3</samples><resolution>1</resolution>
+            <min_angle>-0.05</min_angle><max_angle>0.05</max_angle></horizontal></scan>
+          <range><min>0.5</min><max>30</max><resolution>0.01</resolution></range>
+        </lidar>
+      </sensor>
+    </link>
+    <joint name="mesafe_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>mesafe_link</child>
+    </joint>
+  </model>
+</sdf>

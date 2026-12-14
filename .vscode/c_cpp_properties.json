@@ -1,0 +1,31 @@
+{
+    "configurations": [
+        {
+            "name": "Linux",
+            "includePath": [
+                "${workspaceFolder}/**",
+                "/opt/ros/jazzy/include/**",
+                "/opt/ros/jazzy/include/rclcpp",
+                "/home/enes/px4_ros2_ws/install/px4_msgs/include/px4_msgs/**",
+                "/home/enes/eigen/Eigen/**",
+                "/home/enes/eigen",
+                "/home/enes/px4_ros2_ws/install/px4_msgs/include/px4_msgs",
+                "/opt/ros/jazzy/include/tf2_ros",
+                "/opt/ros/jazzy/include/tf2",
+                "/usr/include/opencv4",
+                "/opt/ros/jazzy/include/std_msgs",
+                "/opt/ros/jazzy/include/apriltag_msgs",
+                "/opt/ros/jazzy/include/builtin_interfaces",
+                "/opt/ros/jazzy/include/libstatistics_collector",
+                "/opt/ros/jazzy/include/geometry_msgs",
+                "/opt/ros/jazzy/include/nav_msgs"
+            ],
+            "defines": [],
+            "compilerPath": "/usr/bin/clang",
+            "cStandard": "c17",
+            "cppStandard": "c++17",
+            "intelliSenseMode": "linux-clang-x64"
+        }
+    ],
+    "version": 4
+}

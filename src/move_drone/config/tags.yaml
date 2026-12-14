@@ -1,0 +1,27 @@
+x500:
+  apriltag_node:                 # node name
+    ros__parameters:
+      # setup (defaults)
+      image_transport: raw    # image format
+      family: Custom48h12     # ic ice tag: buyuk (ID 0) + ortasinda kucuk (ID 100)
+      size: 0.594             # buyuk tagin algilama karesi [m] (0.99 m tag, 10 hucrenin 6'si)
+      max_hamming: 0          # maximum allowed hamming distance (corrected bits)
+      qos_profile: default    # optional qos_profile, "sensor_data", "default", or "system_default"
+
+      # see "apriltag.h" 'struct apriltag_detector' for more documentation on these optional parameters
+      detector:
+          threads: 1          # number of threads
+          decimate: 2.0       # decimate resolution for quad detection
+          blur: 0.0           # sigma of Gaussian blur for quad detection
+          refine: True        # snap to strong gradients
+          sharpening: 0.25    # sharpening of decoded images
+          debug: False         # write additional debugging images to current working directory
+
+
+      pose_estimation_method: "pnp"   # method for estimating the tag pose
+
+      # optional list of tags
+      tag:
+          ids: [0, 100]       # buyuk, kucuk
+          frames: [landing_pad_link, landing_pad_small_link]
+          sizes: [0.594, 0.1188]   # kucuk tag 0.198 m, karesi 0.1188 m

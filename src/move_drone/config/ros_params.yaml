@@ -1,0 +1,22 @@
+pid_control:
+  ros__parameters:
+    use_sim_time: true
+
+    k_p: 0.80
+    k_i: 0.005    # önce sıfır, sistemi anlayın
+    k_d:  -0.50  # önce sıfır
+
+    k_aw: 0.5
+    integral_limit: 0.0
+
+    max_output_vel: 5.0
+    max_output_pos: 5.0
+
+    max_velocity: 6.0
+    max_setpoint_step: 6.0
+
+    target_distance: 0.7
+    look_ahead_distance: 5.0
+
+    land_error_threshold: 0.15   # metre
+    land_hold_time: 0.5         # saniye

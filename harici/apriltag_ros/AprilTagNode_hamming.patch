@@ -1,0 +1,21 @@
+diff --git a/src/AprilTagNode.cpp b/src/AprilTagNode.cpp
+index ca6e437..365f578 100644
+--- a/src/AprilTagNode.cpp
++++ b/src/AprilTagNode.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ // ros
+ #include "pose_estimation.hpp"
+ #include <apriltag_msgs/msg/april_tag_detection.hpp>
+@@ -183,7 +184,10 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
+     if(tag_fun.count(tag_family)) {
+         tf = tag_fun.at(tag_family).first();
+         tf_destructor = tag_fun.at(tag_family).second;
+-        apriltag_detector_add_family(td, tf);
++        // Hata duzeltme tablosu yalnizca kabul edilen hamming kadar: varsayilan 2 bit, buyuk ailelerde
++        // (tagCustom48h12: 42211 kod x 1177 kombinasyon) dugum basina ~4.5 GB bellek yiyordu.
++        const int bits = std::clamp(static_cast<int>(get_parameter("max_hamming").as_int()), 0, 3);
++        apriltag_detector_add_family_bits(td, tf, bits);
+     }
+     else {
+         throw std::runtime_error("Unsupported tag family: " + tag_family);

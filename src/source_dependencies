@@ -1,0 +1,6 @@
+#!/bin/bash
+
+source ~/apriltag/install/setup.bash
+source ~/px4_ros2_ws/install/setup.bash
+
+

@@ -1,0 +1,14 @@
+# colcon
+build/
+install/
+log/
+# gorev kayitlari (log, csv, npy; buyuk)
+suru_kayit/
+# python
+__pycache__/
+*.pyc
+# ayri depo / eski kopyalar / yerel ayarlar
+swarm_drones/
+diger_oturum_dosyalari_*/
+.claude/
+*.yeni

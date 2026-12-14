@@ -1,0 +1,12 @@
+<library path="ugv_formasyon_panel">
+  <class name="ugv_formasyon_panel/UgvFormasyon" type="ugv_formasyon_panel::UgvFormasyonPanel"
+         base_class_type="rviz_common::Panel">
+    <description>UGV surusunun formasyonunu duzenler: takipcilerin lidere gore yerleri, hazir sekiller,
+      carpisma kontrolu ve en kisa yol atamasi; /ugv_suru/formasyon'a yayinlar.</description>
+  </class>
+  <class name="ugv_formasyon_panel/SuruGorev" type="ugv_formasyon_panel::SuruGorevPanel"
+         base_class_type="rviz_common::Panel">
+    <description>Suru gorevini elle yonetir: Kalkis, Dur, Devam, Inisi baslat, Eve don
+      (/suru_gorev/komut); faz, bekleme nedenleri ve inisler (/suru_gorev/durum).</description>
+  </class>
+</library>

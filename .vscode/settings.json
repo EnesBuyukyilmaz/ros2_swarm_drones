@@ -1,0 +1,14 @@
+{
+    "ROS2.distro": "jazzy",
+    "python.autoComplete.extraPaths": [
+        "/home/enes/px4_ros2_ws/install/px4_ros_com/lib/python3.12/site-packages",
+        "/home/enes/px4_ros2_ws/install/px4_msgs/lib/python3.12/site-packages",
+        "/opt/ros/jazzy/lib/python3.12/site-packages"
+    ],
+    "python.analysis.extraPaths": [
+        "/home/enes/px4_ros2_ws/install/px4_ros_com/lib/python3.12/site-packages",
+        "/home/enes/px4_ros2_ws/install/px4_msgs/lib/python3.12/site-packages",
+        "/opt/ros/jazzy/lib/python3.12/site-packages"
+    ],
+    "github.copilot.chat.codeGeneration.useInstructionFiles": true
+}
