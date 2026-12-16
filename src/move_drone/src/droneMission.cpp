@@ -248,8 +248,9 @@ public:
     still_time_ = declare_parameter<double>("touchdown_still_time", 1.0);
     still_speed_ = declare_parameter<double>("touchdown_still_speed", 0.1);
     min_descent_ = declare_parameter<double>("touchdown_min_descent", 0.25);
-    // MATLAB cfg.landing.targetHeight ile ayni: bulusma noktasi = pad + bu [m].
-    target_height_ = declare_parameter<double>("landing_target_height", 0.5);
+    // MATLAB cfg.landing.targetHeight ile ayni: bulusma noktasi = pad + bu [m]. final_align_height ile de ayni
+    // (1.0): yorunge hizalanma yuksekliginde biter, drone sonda yukselmez.
+    target_height_ = declare_parameter<double>("landing_target_height", 1.0);
     // Suru modu (bkz. dosya basi)
     swarm_mode_ = declare_parameter<bool>("swarm_mode", false);
     const auto handover_topic = declare_parameter<std::string>("handover_topic", "/swarm/handover");
