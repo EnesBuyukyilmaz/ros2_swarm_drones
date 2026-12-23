@@ -22,7 +22,9 @@ if kalan < cfg.landing.minRemaining && size(P, 2) >= 2
     % neredeyse sabit; plan yine her dongude cozulur (UGV yeniden kalkarsa Nav2'nin yeni yolu gelir).
     d = P(1:2, end) - P(1:2, end - 1);
     if norm(d) < 1e-6, d = [1; 0]; end
-    uz = cfg.landing.minRemaining - kalan + 2.0;
+    % en az ~20 s'lik yol: kisa uzatma (2 m) hedef UGV giderken tfMax'i ~2-3 s'ye indiriyor, 10+ m'lik
+    % alcalma cozulemiyordu (her plan 'GEC KALDI')
+    uz = cfg.landing.minRemaining - kalan + max(2.0, 20.0 * V);
     q = P(:, end);  q(1:2) = q(1:2) + d / norm(d) * uz;
     P = [P, q];  s = [s, s(end) + uz];
 end

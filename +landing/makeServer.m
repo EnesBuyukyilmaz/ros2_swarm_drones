@@ -21,9 +21,14 @@ ip.addParameter('tagFrame', 'landing_pad_link', @(x) ischar(x) || isstring(x));
 ip.addParameter('name', '', @(x) ischar(x) || isstring(x));
 ip.addParameter('plot', true, @(x) islogical(x) || isnumeric(x));
 ip.addParameter('deferPlot', false, @(x) islogical(x) || isnumeric(x));
+% Hedef UGV'nin kendi odometrisi (or. '/a200_0002/odometry/global'): plandaki UGV HIZI bundan olculur.
+% Yol geometrisi lider UGV'nin Nav2 yolundan (takipciler ona gore sabit ofsette) gelir; ama hedef UGV
+% dururken lider gidiyorsa hiz liderinkinden alinirsa hedef 'kacan' bir pad sanilir, yol sonu tfMax'i
+% ~3 s'ye indirir ve 13 m'lik alcalma cozulemez (3-7 s cozum, 'GEC KALDI': drone'a hic plan gitmez).
+ip.addParameter('ugvSpeedOdom', '', @(x) ischar(x) || isstring(x));
 ip.parse(varargin{:});
 op = ip.Results;
-for f = {'ns', 'tf', 'tagFrame', 'name'}, op.(f{1}) = char(op.(f{1})); end
+for f = {'ns', 'tf', 'tagFrame', 'name', 'ugvSpeedOdom'}, op.(f{1}) = char(op.(f{1})); end
 op.plot = logical(op.plot);
 root = fileparts(fileparts(mfilename('fullpath')));
 cfg  = config();
@@ -43,6 +48,11 @@ latched = {'Durability', 'transientlocal', 'Reliability', 'reliable', 'History',
 sub.tf    = ros2subscriber(node, T.tf,         'tf2_msgs/TFMessage');
 sub.drone = ros2subscriber(node, T.droneState, 'nav_msgs/Odometry');
 sub.ugv   = ros2subscriber(node, T.ugvOdom,    'nav_msgs/Odometry');
+hedefInbox = [];                                     % hedef UGV'nin hizi icin (bos: lider UGV'ninki)
+if ~isempty(op.ugvSpeedOdom) && ~strcmp(op.ugvSpeedOdom, T.ugvOdom)
+    sub.hedef  = ros2subscriber(node, op.ugvSpeedOdom, 'nav_msgs/Odometry');
+    hedefInbox = landing.Inbox(3.0, op.tagFrame);
+end
 sub.ref   = ros2subscriber(node, T.px4Ref,     'sensor_msgs/NavSatFix', latched{:});
 % yol buyuk ve seyrek (~1 Hz): yalnizca geldiginde callback ile (bkz. dosya basi, CPU)
 sub.plan  = ros2subscriber(node, T.ugvPlan,    'nav_msgs/Path',         @(m) inbox.onPlan(m), latched{:});
@@ -93,8 +103,8 @@ rec = landing.Recorder(logFile, cfg);
 
 fprintf('landing server hazir: %d Hz, N = %d, hedef pad + %.2f m, tfMin %.1f s, son yaklasma < %.1f m\n', ...
         cfg.landing.rate, pc.N, h, pc.tfMin, cfg.landing.finalDistance);
-fprintf('  topic''ler %s/*, tag %s (%s), UGV %s, grafik %s\n', op.ns, op.tagFrame, T.tf, T.ugvOdom, ...
-        tern(op.plot, 'acik', 'kapali'));
+fprintf('  topic''ler %s/*, tag %s (%s), UGV %s (hiz: %s), grafik %s\n', op.ns, op.tagFrame, T.tf, T.ugvOdom, ...
+        tern(isempty(hedefInbox), T.ugvOdom, op.ugvSpeedOdom), tern(op.plot, 'acik', 'kapali'));
 % Hazir oldugumuzu kalici yayinla: suru gorevi (suru_gorev.py) inise gecmeden bunu bekler
 pubReady = ros2publisher(node, [op.ns '/server_ready'], 'std_msgs/Bool', latched{:});
 msgReady = ros2message(pubReady);  msgReady.data = true;  send(pubReady, msgReady);
@@ -110,6 +120,7 @@ ctl = struct('phase', @currentPhase, 'hasPending', @hasPending, 'plotPending', @
         inbox.onRef(sub.ref.LatestMessage);
         inbox.onDrone(sub.drone.LatestMessage);
         inbox.onUgv(sub.ugv.LatestMessage);
+        if ~isempty(hedefInbox), hedefInbox.onUgv(sub.hedef.LatestMessage); end
         inbox.onTf(sub.tf.LatestMessage);
 
         % drone_mission kapanirsa /landing/active son degerinde (true) kalir;
@@ -217,7 +228,11 @@ ctl = struct('phase', @currentPhase, 'hasPending', @hasPending, 'plotPending', @
         else
             Vnom = cfg.landing.ugvSpeed;
         end
-        Vmeas = inbox.ugvSpeed(cfg.landing.speedWindow);
+        if isempty(hedefInbox)
+            Vmeas = inbox.ugvSpeed(cfg.landing.speedWindow);
+        else
+            Vmeas = hedefInbox.ugvSpeed(cfg.landing.speedWindow);   % hedef UGV dururken V ~ 0: sabit pad
+        end
         if isnan(Vmeas), Vmeas = Vnom; end
         V = max(min(Vnom, Vmeas), cfg.landing.minSpeed);   % NavPath V > 0 ister
     end
