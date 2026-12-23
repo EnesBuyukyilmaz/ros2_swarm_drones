@@ -124,7 +124,7 @@ echo "6. MATLAB iniş sunucusu başlatılıyor (Yeni Terminal Penceresinde)..."
 # Hazır olması 1-2 dk sürer ("landing server hazir" satırı); iniş aktif
 # olana kadar bekler, UGV yolun sonuna gelince koşunun grafiğini açar.
 MATLAB_BIN=/usr/local/MATLAB/R2026a/bin/matlab
-LANDING_DIR="$HOME/Downloads/asdf-master/asdf"
+LANDING_DIR="${ASDF:-$HOME/ros2_swarm_drones_ws/matlab}"
 if [ -x "$MATLAB_BIN" ] && [ -d "$LANDING_DIR" ]; then
     gnome-terminal --title="MATLAB iniş sunucusu" -- bash -c "cd '$LANDING_DIR' && '$MATLAB_BIN' -batch 'addpath(pwd); landing.runServer()'; exec bash"
 else
