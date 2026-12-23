@@ -45,6 +45,13 @@
 //   hover_height'a (15 m) iner. GECIS (bekleme noktasina gidis) transit_speed (5 m/s) ile sinirli.
 //   Suru drone'larindan gelen yansimalar /swarm/uav_<i>/state konumlarina gore ayiklanir.
 //
+// Drone'lar arasi ayrilma (swarm_ids, priority_order): baska bir drone yatayda separation_horizontal (2 m)
+//   VE dikeyde separation_vertical (2 m) yakindaysa, oncelik sirasinda (priority_order: inis plani, once
+//   en dusuk batarya; listede olmayan suru drone'lari hep oncelikli) geride olan drone bulundugu noktada
+//   durur (alcalmaz, ilerlemez); oncelikli olan devam eder. Mesafe +0.5 m'yi 1 s asinca kaldigi yerden
+//   devam eder (MATLAB drone'un o anki durumundan yeniden planlar). Inmis (disarm) drone'lar, KONMA ve
+//   engel kacisi haric.
+//
 // UGV egimi (ugv_ok_topic, std_msgs/Bool, egim_bekci.py: <ns>/inis_uygun): UGV inise uygun degilse
 //   (cok egimli) inis baslamaz; INIS_BEKLE / INIS_TAKIP / SON_YAKLASMA'da ise iptal edilir (deneme
 //   sayilmaz): 'EGIM_BEKLEME', drone hover_height'ta (15 m) UGV'yi izleyerek bekler. UGV yeniden uygun
@@ -216,7 +223,7 @@ public:
     // Otomatik inis kosullari (bkz. dosya basi). auto_landing calisirken de
     // degistirilebilir.
     declare_parameter<bool>("auto_landing", true);
-    auto_min_ugv_speed_ = declare_parameter<double>("auto_landing_min_ugv_speed", 0.3);
+    auto_min_ugv_speed_ = declare_parameter<double>("auto_landing_min_ugv_speed", -1.0);
     auto_tag_window_ = declare_parameter<double>("auto_landing_tag_window", 0.5);
     auto_min_detections_ = declare_parameter<int>("auto_landing_min_detections", 3);
     // Son yaklasma (bkz. dosya basi)
@@ -272,13 +279,14 @@ public:
     const auto L = declare_parameter<std::string>("landing_ns", "/landing");
     tag_id_ = declare_parameter<int>("tag_id", -1);
     small_tag_id_ = declare_parameter<int>("small_tag_id", -1);    // ic ice pad'in kucuk tag'i
-    retry_max_ = declare_parameter<int>("retry_max", 3);           // 0: yeniden deneme yok (eski davranis)
+    // -1: sinirsiz (basarili olana kadar dener), 0: yeniden deneme yok (eski davranis), N: N deneme
+    retry_max_ = declare_parameter<int>("retry_max", -1);
     retry_height_ = declare_parameter<double>("retry_height", -1.0);    // <= 0: hover_height
     if (retry_height_ <= 0.0) {retry_height_ = hover_height_;}
     landing_timeout_ = declare_parameter<double>("landing_timeout", 90.0);   // <= 0: yok
     const auto ugv_ok_topic = declare_parameter<std::string>("ugv_ok_topic", "");   // bos: egim yok sayilir
     const auto range_topics = declare_parameter<std::vector<std::string>>("range_topics", std::vector<std::string>{});
-    engel_ayar_.taban = declare_parameter<double>("obstacle_distance", 2.0);
+    engel_ayar_.taban = declare_parameter<double>("obstacle_distance", 3.0);
     engel_ayar_.tepki = declare_parameter<double>("obstacle_reaction_time", 1.0);
     engel_ayar_.fren = declare_parameter<double>("obstacle_brake_accel", 3.0);
     engel_ayar_.alt_pay = declare_parameter<double>("obstacle_min_height", 3.0);
@@ -292,6 +300,24 @@ public:
     // geride kaliyor -> UGV ustundeki drone 'dustu' sanilip kaldiriliyordu)
     const auto drone_fix_topic = declare_parameter<std::string>("drone_fix_topic", "");
     const auto swarm_ids = declare_parameter<std::vector<int64_t>>("swarm_ids", std::vector<int64_t>{});
+    sep_h_ = declare_parameter<double>("separation_horizontal", 2.0);
+    sep_v_ = declare_parameter<double>("separation_vertical", 2.0);
+    // ayrilma esikleri calisirken degistirilebilir (demo: ros2 param set /drone_mission_uav_k separation_horizontal 6.0)
+    param_cb_ = add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter> & ps) {
+        rcl_interfaces::msg::SetParametersResult r;
+        r.successful = true;
+        for (const auto & p : ps) {
+          const bool sayi = p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE ||
+            p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER;
+          if (!sayi) {continue;}
+          const double v = p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE ? p.as_double() :
+            static_cast<double>(p.as_int());
+          if (p.get_name() == "separation_horizontal") {sep_h_ = v;}
+          if (p.get_name() == "separation_vertical") {sep_v_ = v;}
+        }
+        return r;
+      });
+    oncelik_ = declare_parameter<std::vector<int64_t>>("priority_order", std::vector<int64_t>{});
     tag_lost_timeout_ = declare_parameter<double>("tag_lost_timeout", 3.0);
     plan_stale_timeout_ = declare_parameter<double>("plan_stale_timeout", 3.0);
     land_wait_timeout_ = declare_parameter<double>("land_wait_timeout", 10.0);
@@ -375,6 +401,7 @@ public:
           "/swarm/uav_" + std::to_string(j) + "/state", rclcpp::SensorDataQoS(),
           [this](const swarm_interfaces::msg::SwarmState::SharedPtr m) {
             suru_[m->id] = {m->p.x, m->p.y, m->p.z, sim_now_};
+            suru_arm_[m->id] = m->armed;
           }));
     }
 
@@ -397,12 +424,7 @@ public:
 
     // Plan zamanlamasi sim zamaniyla yapilir (tag ve drone durumu damgalari da
     // sim zamani). Node'un kendi saati duvar saati kalir (PX4 mesajlari icin).
-    clock_sub_ = create_subscription<rosgraph_msgs::msg::Clock>(
-      "/clock", rclcpp::ClockQoS(),
-      [this](const rosgraph_msgs::msg::Clock::SharedPtr msg) {
-        sim_now_ = msg->clock.sec + msg->clock.nanosec * 1e-9;
-        has_clock_ = true;
-      });
+    aboneSaat();
 
     // Nav2 /plan'i kalici degil; MATLAB her an baslayabilsin diye kopyalanir.
     ugv_plan_sub_ = create_subscription<nav_msgs::msg::Path>(
@@ -509,6 +531,9 @@ public:
     // panel icin: drone ne yapiyor / neyi bekliyor (JSON, 2 Hz)
     detay_pub_ = create_publisher<std_msgs::msg::String>(L + "/durum_detay", 10);
     detay_timer_ = create_wall_timer(std::chrono::milliseconds(500), [this]() {publishDetay();});
+    // engel raporu (insan icin; bkz. engel.hpp raporJson): neden alcalmiyor, engel nerede, ne yapiyor
+    engel_pub_ = create_publisher<std_msgs::msg::String>("/uav_" + std::to_string(target_system_) + "/engel", 10);
+    engel_timer_ = create_wall_timer(std::chrono::milliseconds(500), [this]() {publishEngelRaporu();});
     if (swarm_mode_) {
       phase_ = Phase::STANDBY;
       handover_name_ = "uav_" + std::to_string(target_system_);
@@ -564,6 +589,7 @@ private:
 
   void loop()
   {
+    saatKontrol();
     publishPhase();
     if (phase_ == Phase::STANDBY) {               // suru modu: drone'u formation_agent ucuruyor
       return;
@@ -587,10 +613,13 @@ private:
     if (!olcum_.empty() && has_clock_) {
       checkObstacle();
     }
+    if (has_clock_) {
+      checkSeparation();
+    }
     if (isLanding() && phase_ != Phase::LAND_TOUCH) {
       if (!ugv_ok_) {
         tiltHold("UGV cok egimli, inis iptal");
-      } else if (landing_timeout_ > 0.0 && retry_max_ > 0 && sim_now_ - land_start_sim_ > landing_timeout_) {
+      } else if (landing_timeout_ > 0.0 && retry_max_ != 0 && sim_now_ - land_start_sim_ > landing_timeout_) {
         char r[96];
         std::snprintf(r, sizeof(r), "inis %.0f s'dir tamamlanmadi (zaman asimi)", sim_now_ - land_start_sim_);
         retryLanding(r);
@@ -910,6 +939,11 @@ private:
     char b[256];
     const double tag_yas = sim_now_ - last_tag_sim_;
     const double v = ugvSpeed();
+    if (ayrilma_bekle_) {
+      std::snprintf(b, sizeof(b), "AYRILMA: uav_%d yatayda %.1f m, dikeyde %.1f m (< %.0f / %.0f m): yol veriyor, "
+        "yerinde duruyor (%s)", ayrilma_kim_, ayrilma_h_, ayrilma_v_, sep_h_, sep_v_, phaseName());
+      return b;
+    }
     switch (phase_) {
       case Phase::STANDBY:
         return "suruyle ucuyor (formation_agent); devir (tag gorulunce suru_gorev'den) bekleniyor";
@@ -918,7 +952,7 @@ private:
       case Phase::CLIMB:
       case Phase::TRANSIT:
       case Phase::HOLD:
-        if (engel_kacis_) {return "ENGELDEN KACIYOR: " + kacis_neden_;}
+        if (engel_kacis_) {return "ENGELDEN KACIYOR: " + kacis_neden_ + " (yukseliyor, UGV GPS ile engelden uzak izleniyor)";}
         if (landing_failed_) {return "inis basarisiz (" + son_neden_ + "); UGV'yi izleyerek bekliyor";}
         if (tilt_hold_) {return "UGV egimli: inis yok, 15 m'de UGV'yi (GPS) izleyerek bekliyor";}
         if (!control_mode_.flag_armed) {return "yerde: kalkmadan once konum tahmininin oturmasi bekleniyor";}
@@ -966,18 +1000,120 @@ private:
     return "";
   }
 
+  // panel 'Engel' sutunu: inisi su an engelleyen / degistiren durumlar
+  std::vector<std::string> engelListesi() const
+  {
+    std::vector<std::string> e;
+    char b[160];
+    if (ayrilma_bekle_) {
+      std::snprintf(b, sizeof(b), "uav_%d ile carpisma onleniyor: yol veriyor (yatay %.1f m, dikey %.1f m)",
+        ayrilma_kim_, ayrilma_h_, ayrilma_v_);
+      e.emplace_back(b);
+    }
+    if (engel_kacis_) {
+      e.push_back("engel kacisi: " + kacis_neden_ + " -> yukseliyor, UGV'yi engelden uzak izliyor");
+    } else if (sim_now_ - son_engel_t_ < 1.0) {
+      e.emplace_back("altinda / yaninda engel var: irtifa korunuyor");
+    }
+    if (!ugv_ok_ || tilt_hold_) {
+      e.emplace_back("landing pad egimli (UGV egimi > 10 derece): inis bekletiliyor");
+    }
+    return e;
+  }
+
+  // /uav_<k>/engel: devirden sonra (inis, kacis, bekleme) alcalmayi durduran / degistiren her neden,
+  // yeri ve ne yapildigi; suru_rviz.py RViz'de isaretler, suru_gorev panelde 'Neden alcalmiyor?' yazar
+  void publishEngelRaporu()
+  {
+    if (!engel_pub_ || !local_pos_ || phase_ == Phase::STANDBY || phase_ == Phase::LANDED ||
+      phase_ == Phase::WAIT_DATA)
+    {
+      return;
+    }
+    const auto & lp = *local_pos_;
+    namespace en = move_drone::engel;
+    std::array<double, 3> p = en::Durum::nanArr();
+    const auto self = suru_.find(target_system_);
+    const bool konum = self != suru_.end() && sim_now_ - self->second[3] < 0.5;   // ortak ENU
+    if (konum) {p = {self->second[0], self->second[1], self->second[2]};}
+    const std::array<double, 3> v_simdi{lp.vy, lp.vx, -lp.vz};
+    auto d = obstacleState(engel_kacis_ ? kacis_v_ : v_simdi);
+    if (!konum) {d.yatay_nokta = d.asagi_nokta = en::Durum::nanArr();}   // noktalar yanlis yerde olurdu
+    const double psi = std::isfinite(lp.heading) ? M_PI / 2.0 - lp.heading : 0.0;
+    std::string nedenler = (d.var() || d.asagi || d.yukari) ? en::engelNesneleri(d, p, psi) : std::string();
+    auto ekle = [&nedenler](const std::string & n) {nedenler += (nedenler.empty() ? "" : ", ") + n;};
+    char b[320];
+    if (ayrilma_bekle_) {
+      std::array<double, 3> q = en::Durum::nanArr();
+      const auto o = suru_.find(ayrilma_kim_);
+      if (o != suru_.end()) {q = {o->second[0], o->second[1], o->second[2]};}
+      std::snprintf(b, sizeof(b), "uav_%d cok yakin: yatayda %.1f m, dikeyde %.1f m (sinir %.0f / %.0f m); iniste "
+        "onun onceligi var.", ayrilma_kim_, ayrilma_h_, ayrilma_v_, sep_h_, sep_v_);
+      ekle(en::ekNesne("drone", &q, b));
+    }
+    const bool egim = !ugv_ok_ || tilt_hold_;
+    if (egim) {
+      ekle(en::ekNesne("egim", nullptr, "Inecegi UGV'nin pad'i egimli (10 dereceden fazla); egimli pad'e inilmez."));
+    }
+    std::string baslik, yapilan, devam;
+    if (engel_kacis_) {
+      baslik = "ENGELDEN KACIYOR";
+      yapilan = "Yatayda durdu ve yukseliyor (en az 3 m); ustu kapaliysa engelden uzaga yana kaciyor. UGV'yi "
+        "engelden uzak taraftan izliyor.";
+      if (retrying_) {yapilan += " Inis yarida kaldi, yeniden denenecek.";}
+      devam = "Engel 2 s gorunmeyince UGV'yi izlemeye doner; UGV'nin ustunde 3 s engelsiz kalinca 0.5 m/s ile "
+        "15 m'ye iner ve tag gorulunce inis yeniden baslar.";
+    } else if (ayrilma_bekle_) {
+      baslik = "YOL VERIYOR";
+      yapilan = "Bulundugu yerde duruyor: alcalmiyor, ilerlemiyor.";
+      std::snprintf(b, sizeof(b), "uav_%d yatayda %.1f m ya da dikeyde %.1f m'den uzaklasinca 1 s sonra kaldigi "
+        "yerden devam eder.", ayrilma_kim_, sep_h_ + 0.5, sep_v_ + 0.5);
+      devam = b;
+    } else if (egim) {
+      baslik = "INIS BEKLETILIYOR";
+      yapilan = "15 m'de UGV'yi (GPS) izleyerek bekliyor.";
+      devam = "Pad yeniden duzlesince (egim 10 derecenin altina inince) tag gorulurse inis kendiliginden baslar.";
+    } else if (d.asagi) {
+      if (isLanding()) {
+        baslik = "ALTINDA ENGEL";
+        yapilan = "Inise devam ediyor; engele 2 m'den fazla yaklasirsa inisi birakip yukselecek.";
+        devam = "Engel 2 m'den uzak kaldikca inis surer.";
+      } else if (track_ugv_ && goal_height_ > hover_height_ + 0.1) {
+        baslik = "ALCALMIYOR";
+        yapilan = "Engelden sonra 15 m'ye inmesi gerekiyor ama altinda engel var; irtifasini koruyor.";
+        devam = "Altinda 3 s boyunca engel gorulmeyince 0.5 m/s ile 15 m'ye iner.";
+      } else {
+        baslik = "ALTINDA ENGEL";
+        yapilan = "Irtifasini koruyor.";
+        devam = "Engel altindan cekilince durum normale doner.";
+      }
+    } else if (!nedenler.empty()) {
+      baslik = "ENGEL GORULDU";
+      yapilan = "Tepki veriyor (kacis ya da inisin yeniden denenmesi basliyor).";
+    }
+    std_msgs::msg::String m;
+    m.data = en::raporJson(sim_now_, "inis (drone_mission)", p, groundHeight(), nedenler, baslik, yapilan, devam);
+    engel_pub_->publish(m);
+  }
+
   void publishDetay()
   {
     if (!detay_pub_ || !local_pos_) {return;}
+    std::string engeller = "[";
+    for (auto en : engelListesi()) {
+      for (auto & c : en) {if (c == '"' || c == '\\') {c = '\'';}}
+      engeller += (engeller.size() > 1 ? ", \"" : "\"") + en + "\"";
+    }
+    engeller += "]";
     const double tag_yas = sim_now_ - last_tag_sim_;
     std::string aciklama = durumAciklama();
     for (auto & c : aciklama) {if (c == '"' || c == '\\') {c = '\'';}}
-    char b[640];
+    char b[1200];
     std::snprintf(b, sizeof(b), "{\"faz\": \"%s\", \"aciklama\": \"%s\", \"tag_yas\": %.1f, \"tag\": \"%s\", "
-      "\"irtifa\": %.1f, \"deneme\": %d, \"deneme_max\": %d, \"ugv_uygun\": %s}",
+      "\"irtifa\": %.1f, \"deneme\": %d, \"deneme_max\": %d, \"ugv_uygun\": %s, \"engeller\": %s}",
       phaseName(), aciklama.c_str(), tag_yas > 1e6 ? -1.0 : tag_yas,
       tag_yas > 2.0 ? "-" : (son_tag_kucuk_ ? "kucuk" : "buyuk"), groundHeight(), retries_, retry_max_,
-      ugv_ok_ ? "true" : "false");
+      ugv_ok_ ? "true" : "false", engeller.c_str());
     std_msgs::msg::String m;
     m.data = b;
     detay_pub_->publish(m);
@@ -1605,7 +1741,7 @@ private:
     }
 
     // pad'i kaciriyor mu: tag ile olculen pad'e yatay uzaklik (kucuk tag pad'e 0.5 m'ye kadar gorunur)
-    if (retry_max_ > 0 && pad_ && sim_now_ - pad_->stamp < 1.0 && h < 0.6) {
+    if (retry_max_ != 0 && pad_ && sim_now_ - pad_->stamp < 1.0 && h < 0.6) {
       const auto d = droneEnu();
       const double off = std::hypot(d[0] - pad_->x, d[1] - pad_->y);
       if (off > pad_miss_dist_) {
@@ -1648,14 +1784,14 @@ private:
 
   void finishLanding()
   {
-    if (retry_max_ > 0 && droneEnu()[2] < padZ() - 0.3) {
+    if (retry_max_ != 0 && droneEnu()[2] < padZ() - 0.3) {
       char r[96];
       std::snprintf(r, sizeof(r), "pad yerine zemine indi (pad'in %.2f m altinda)", padZ() - droneEnu()[2]);
       retryLanding(r);
       return;
     }
     double ofs = 0.0;
-    if (retry_max_ > 0 && (gpsOffset(ofs) || targetUgvOffset(ofs)) && ofs > landed_max_offset_) {
+    if (retry_max_ != 0 && (gpsOffset(ofs) || targetUgvOffset(ofs)) && ofs > landed_max_offset_) {
       char r[128];
       std::snprintf(r, sizeof(r), "konuldu ama UGV'nin ustunde degil (UGV'nin kendi GPS'ine yatay %.2f m > %.1f m)",
         ofs, landed_max_offset_);
@@ -1723,7 +1859,7 @@ private:
   // PX4 yerdeyken durgun varsayar, UGV ustunde tasinan drone'un tahmini geride kalir).
   void checkLanded()
   {
-    if (retry_max_ <= 0 || !tgt_fix_sub_ || !drone_fix_sub_ || !gpsFresh()) {return;}
+    if (retry_max_ == 0 || !tgt_fix_sub_ || !drone_fix_sub_ || !gpsFresh()) {return;}
     if (!landed_ref_ok_) {                  // konarken GPS yoktu: simdi referans al
       landed_ref_ok_ = true;
       landed_ugv_ll_ = {tgt_fix_->latitude, tgt_fix_->longitude};
@@ -1785,7 +1921,7 @@ private:
     releaseUgv();
     resumeUgvRoute();
     track_ugv_ = true;
-    if (retries_ >= retry_max_) {
+    if (retry_max_ > 0 && retries_ >= retry_max_) {
       landing_failed_ = true;
       retrying_ = false;
       goal_height_ = hover_height_;
@@ -1795,8 +1931,9 @@ private:
       ++retries_;
       retrying_ = true;
       goal_height_ = retry_height_;
-      RCLCPP_ERROR(get_logger(), "[TEKRAR %d/%d] %s -> UGV'yi izleyerek %.0f m'ye yukseliyor, tag gorulunce "
-        "inis yeniden baslayacak.", retries_, retry_max_, reason.c_str(), retry_height_);
+      RCLCPP_ERROR(get_logger(), "[TEKRAR %d/%s] %s -> UGV'yi izleyerek %.0f m'ye yukseliyor, tag gorulunce "
+        "inis yeniden baslayacak.", retries_, retry_max_ < 0 ? "sinirsiz" : std::to_string(retry_max_).c_str(),
+        reason.c_str(), retry_height_);
     }
     if (kacis) {
       startEscape();
@@ -1837,6 +1974,75 @@ private:
     return move_drone::engel::degerlendir(olcum_, engel_ayar_, sim_now_, p, v, psi, groundHeight(), suru);
   }
 
+  // oncelik: priority_order'da once gelen daha oncelikli; listede olmayan (suru drone'u) hep oncelikli
+  bool oncelikliMi(int j) const
+  {
+    const auto bul = [this](int k) {
+        return std::find(oncelik_.begin(), oncelik_.end(), static_cast<int64_t>(k)) - oncelik_.begin();
+      };
+    const auto ben = bul(target_system_), o = bul(j);
+    if (o == static_cast<long>(oncelik_.size())) {return true;}
+    if (ben == static_cast<long>(oncelik_.size())) {return false;}
+    return o < ben;
+  }
+
+  // Drone'lar arasi ayrilma (bkz. dosya basi)
+  void checkSeparation()
+  {
+    const bool aktif = control_mode_.flag_armed && !engel_kacis_ && (phase_ == Phase::CLIMB ||
+      phase_ == Phase::TRANSIT || phase_ == Phase::HOLD || phase_ == Phase::LAND_WAIT ||
+      phase_ == Phase::LAND_TRACK || phase_ == Phase::LAND_FINAL);
+    const auto self = suru_.find(target_system_);
+    if (!aktif || self == suru_.end() || sim_now_ - self->second[3] > 0.5) {
+      if (ayrilma_bekle_) {
+        ayrilma_bekle_ = false;
+        RCLCPP_INFO(get_logger(), "[AYRILMA] bitti (koruma disi faz / konum yok).");
+      }
+      return;
+    }
+    const auto & me = self->second;
+    int kim = -1;
+    double en_h = 1e9, en_v = 1e9;
+    bool cakisma = false, yakin = false;
+    for (const auto & [j, q] : suru_) {
+      if (j == target_system_ || sim_now_ - q[3] > 1.0) {continue;}
+      const auto arm = suru_arm_.find(j);
+      if (arm != suru_arm_.end() && !arm->second) {continue;}      // inmis (motorlari kapali)
+      const double dh = std::hypot(q[0] - me[0], q[1] - me[1]), dv = std::abs(q[2] - me[2]);
+      if (dh < sep_h_ + 0.5 && dv < sep_v_ + 0.5 && oncelikliMi(j)) {yakin = true;}
+      if (dh < sep_h_ && dv < sep_v_ && oncelikliMi(j) && dh < en_h) {
+        cakisma = true;
+        kim = j;
+        en_h = dh;
+        en_v = dv;
+      }
+    }
+    if (cakisma) {
+      ayrilma_temiz_ = -1.0;
+      ayrilma_kim_ = kim;
+      ayrilma_h_ = en_h;
+      ayrilma_v_ = en_v;
+      if (!ayrilma_bekle_) {
+        ayrilma_bekle_ = true;
+        ayrilma_nokta_ = Ned{local_pos_->x, local_pos_->y, local_pos_->z};
+        RCLCPP_WARN(get_logger(), "[AYRILMA] uav_%d yatayda %.2f m, dikeyde %.2f m (< %.1f / %.1f m): yol veriyor, "
+          "yerinde duruyor (%s).", kim, en_h, en_v, sep_h_, sep_v_, phaseName());
+      }
+      return;
+    }
+    if (!ayrilma_bekle_) {return;}
+    if (yakin) {                                   // histerezis: +0.5 m disina cikana kadar bekle
+      ayrilma_temiz_ = -1.0;
+      return;
+    }
+    if (ayrilma_temiz_ < 0.0) {
+      ayrilma_temiz_ = sim_now_;
+    } else if (sim_now_ - ayrilma_temiz_ > 1.0) {
+      ayrilma_bekle_ = false;
+      RCLCPP_WARN(get_logger(), "[AYRILMA] uav_%d uzaklasti: devam ediliyor (%s).", ayrilma_kim_, phaseName());
+    }
+  }
+
   void checkObstacle()
   {
     const bool aktif = phase_ == Phase::CLIMB || phase_ == Phase::TRANSIT || phase_ == Phase::HOLD ||
@@ -1853,7 +2059,7 @@ private:
     }
     const std::array<double, 3> v_simdi{lp.vy, lp.vx, -lp.vz};
     const auto d = obstacleState(engel_kacis_ ? kacis_v_ : v_simdi);
-    if (d.var() || d.asagi) {son_engel_t_ = sim_now_;}     // altta agac varken de 15 m'ye inilmez
+    if (d.var() || d.asagi) {son_engel_t_ = sim_now_;}     // alttaki engele dikeyde 3 m kalinca alcalma durur
     if (engel_kacis_) {
       updateEscape(d);
       return;
@@ -1885,6 +2091,32 @@ private:
       "temizlenene kadar yukseliyor.", kacis_neden_.c_str(), groundHeight(), std::hypot(kacis_v_[0], kacis_v_[1]));
   }
 
+  // Kacarken de inilecek UGV'nin GPS'i yatayda izlenir: hedef UGV'nin ustundeki bekleme noktasi, ama
+  // engele dogru bilesen atilir (engel yanda / arkadaysa serbest) ve drone'un en fazla kacis_takip_adim_
+  // (4 m) onune konur: yavas izler, tirmanma surer, engele yaklasilmaz.
+  void escapeTrackUgv(const move_drone::engel::Durum & d)
+  {
+    const auto & lp = *local_pos_;
+    const auto t = ugvTargetNed();
+    if (!t) {return;}
+    double dx = t->x - lp.x, dy = t->y - lp.y;
+    if (d.yatay && std::isfinite(d.yon)) {
+      const double ox = std::sin(d.yon), oy = std::cos(d.yon);     // engele dogru, NED (x kuzey, y dogu)
+      const double ileri = dx * ox + dy * oy;
+      if (ileri > 0.0) {
+        dx -= ileri * ox;
+        dy -= ileri * oy;
+      }
+    }
+    const double n = std::hypot(dx, dy);
+    if (n > kacis_takip_adim_) {
+      dx *= kacis_takip_adim_ / n;
+      dy *= kacis_takip_adim_ / n;
+    }
+    target_.x = lp.x + dx;
+    target_.y = lp.y + dy;
+  }
+
   void updateEscape(const move_drone::engel::Durum & d)
   {
     const auto & lp = *local_pos_;
@@ -1892,6 +2124,7 @@ private:
       kacis_temiz_ = -1.0;
       if (!d.yukari && groundHeight() < kacis_max_) {
         target_.z = std::min(target_.z, lp.z - 2.0);            // yukari bos: yukselmeye devam
+        escapeTrackUgv(d);
       } else if (d.yatay && std::isfinite(d.yon)) {             // yukari kapali / tavan: yana kac
         target_.x = lp.x - 2.0 * std::sin(d.yon);
         target_.y = lp.y - 2.0 * std::cos(d.yon);
@@ -1903,9 +2136,10 @@ private:
     }
     // en az kacis_min_tirmanma_ (3 m) yuksel: yalnizca geri sekip uzaklasinca 'temiz' sayilirsa ayni engele
     // yeniden gidilir ve kacis / gecis dongusu uzar (testte 9 dongu); yukari kapaliysa beklenmez
-    if (lp.z > kacis_z0_ - kacis_min_tirmanma_ && !d.yukari && groundHeight() < kacis_max_) {
-      target_.z = std::min(target_.z, kacis_z0_ - kacis_min_tirmanma_);
-      kacis_temiz_ = -1.0;
+    escapeTrackUgv(d);                                          // engel gorunmuyor: UGV'yi izle
+    if (lp.z > kacis_z0_ - kacis_min_tirmanma_ + 0.3 && !d.yukari && groundHeight() < kacis_max_) {
+      target_.z = std::min(target_.z, kacis_z0_ - kacis_min_tirmanma_);   // 0.3 m pay: PX4 hedefe asimptotik
+      kacis_temiz_ = -1.0;                                                 // yaklasir, tam esitlik 30 s surebiliyor
       return;
     }
     if (kacis_temiz_ < 0.0) {
@@ -1928,7 +2162,7 @@ private:
   // INIS_BEKLE / INIS_TAKIP: tag kaybi, plan gelmemesi; true: yeniden deneme baslatildi
   bool landingWatchdog()
   {
-    if (retry_max_ <= 0) {
+    if (retry_max_ == 0) {
       return false;
     }
     char r[96] = "";
@@ -1952,7 +2186,7 @@ private:
 
   void abortFinal(const char * reason)
   {
-    if (retry_max_ > 0) {
+    if (retry_max_ != 0) {
       retryLanding(std::string("son yaklasma iptal: ") + reason);
       return;
     }
@@ -2277,7 +2511,10 @@ private:
     msg.velocity = {kNan, kNan, kNan};
     msg.acceleration = {kNan, kNan, kNan};
 
-    if (phase_ == Phase::LAND_TRACK && plan_) {
+    if (ayrilma_bekle_) {                         // baska drone'a yol veriyor: yerinde dur
+      msg.position = {static_cast<float>(ayrilma_nokta_.x), static_cast<float>(ayrilma_nokta_.y),
+        static_cast<float>(ayrilma_nokta_.z)};
+    } else if (phase_ == Phase::LAND_TRACK && plan_) {
       // ENU -> NED; konum + hiz + ivme feedforward (trajectory_tracking.cpp gibi)
       const auto s = evaluatePlan(sim_now_);
       msg.position = {static_cast<float>(s.p[1]), static_cast<float>(s.p[0]),
@@ -2370,6 +2607,27 @@ private:
   rclcpp::Subscription<NavSatFix>::SharedPtr ugv_fix_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr command_sub_;
   rclcpp::Subscription<rosgraph_msgs::msg::Clock>::SharedPtr clock_sub_;
+  std::chrono::steady_clock::time_point saat_abone_t_;
+
+  void aboneSaat()
+  {
+    clock_sub_.reset();
+    clock_sub_ = create_subscription<rosgraph_msgs::msg::Clock>(
+      "/clock", rclcpp::ClockQoS(),
+      [this](const rosgraph_msgs::msg::Clock::SharedPtr msg) {
+        sim_now_ = msg->clock.sec + msg->clock.nanosec * 1e-9;
+        has_clock_ = true;
+      });
+    saat_abone_t_ = std::chrono::steady_clock::now();
+  }
+
+  // ROS kesfi /clock yayincisini kacirdiysa (cok surec ayni anda acilinca) 5 s'de bir yeniden abone ol
+  void saatKontrol()
+  {
+    if (has_clock_ || std::chrono::steady_clock::now() - saat_abone_t_ < std::chrono::seconds(5)) {return;}
+    RCLCPP_WARN(get_logger(), "/clock gelmiyor: aboneligi yeniden kuruyorum (ROS kesfi kacirmis olabilir).");
+    aboneSaat();
+  }
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr ugv_plan_sub_;
   rclcpp::Subscription<MultiDOFJointTrajectory>::SharedPtr trajectory_sub_;
   rclcpp::Subscription<AprilTagDetectionArray>::SharedPtr tag_sub_;
@@ -2389,6 +2647,7 @@ private:
   bool swarm_mode_{false};
   std::string handover_name_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr handover_sub_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr phase_pub_;
   Ned target_{0.0, 0.0, 0.0};
   double climb_x_{0.0};
@@ -2451,6 +2710,8 @@ private:
   std::string son_neden_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr detay_pub_;
   rclcpp::TimerBase::SharedPtr detay_timer_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr engel_pub_;
+  rclcpp::TimerBase::SharedPtr engel_timer_;
   double tag_arama_{-1.0}, align_t0_{-1.0}, tag_fresh_{0.5}, tag_search_height_{8.0}, tag_search_timeout_{20.0};
   double aligned_since_{-1.0};
   double land_cmd_sim_{0.0};
@@ -2480,7 +2741,7 @@ private:
   std::deque<double> tag_times_;                   // tag tespit anlari (sim) [s]
   std::deque<std::array<double, 3>> ugv_track_;    // UGV (t, x, y), map
   bool auto_blocked_{false};
-  double auto_min_ugv_speed_{0.3};
+  double auto_min_ugv_speed_{-1.0};
   double auto_tag_window_{0.5};
   int auto_min_detections_{3};
 
@@ -2492,7 +2753,7 @@ private:
   int target_system_{1};
   int tag_id_{-1};                                    // -1: her tag
   int small_tag_id_{-1};
-  int retry_max_{3}, retries_{0};
+  int retry_max_{-1}, retries_{0};
   double retry_height_{15.0}, tag_lost_timeout_{3.0}, plan_stale_timeout_{3.0}, land_wait_timeout_{10.0};
   double pad_miss_dist_{0.45}, goal_height_{-1.0}, last_tag_sim_{-1e9};
   bool track_ugv_{false}, retrying_{false}, landing_failed_{false};
@@ -2502,10 +2763,18 @@ private:
   std::vector<move_drone::engel::Olcum> olcum_;
   move_drone::engel::Ayar engel_ayar_;
   std::map<int, std::array<double, 4>> suru_;    // id -> (ENU konum, alinma ani)
+  std::map<int, bool> suru_arm_;                   // id -> motorlar acik mi (inmis drone'lar yok sayilir)
+  // drone'lar arasi ayrilma
+  double sep_h_{2.0}, sep_v_{2.0}, ayrilma_temiz_{-1.0}, ayrilma_h_{0.0}, ayrilma_v_{0.0};
+  std::vector<int64_t> oncelik_;
+  bool ayrilma_bekle_{false};
+  int ayrilma_kim_{-1};
+  Ned ayrilma_nokta_{0.0, 0.0, 0.0};
   std::vector<rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr> range_subs_;
   std::vector<rclcpp::Subscription<swarm_interfaces::msg::SwarmState>::SharedPtr> swarm_subs_;
   bool engel_kacis_{false};
-  double kacis_temiz_{-1.0}, son_engel_t_{-1e9}, kacis_max_{45.0}, kacis_z0_{0.0}, kacis_min_tirmanma_{3.0};
+  double kacis_temiz_{-1.0}, son_engel_t_{-1e9}, kacis_max_{45.0}, kacis_z0_{0.0}, kacis_min_tirmanma_{3.0},
+    kacis_takip_adim_{4.0};
   double transit_speed_{5.0};
   double settle_start_{-1.0}, settle_ok_since_{-1.0}, arm_bekle_since_{-1.0}, arm_timeout_{30.0};
   bool settle_done_{false};

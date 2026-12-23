@@ -17,7 +17,9 @@ Yayinlar (hepsi 'map' frame'inde; map = Gazebo dunyasi ENU, UGV'nin Nav2 haritas
   --ugv verilirse UGV surusu: araclar (kutu, tag ID'si, iz) ve takipcilerin slot noktalari
 """
 import argparse
+import json
 import math
+import time
 
 import rclpy
 from geometry_msgs.msg import Point, PointStamped, PoseStamped, TransformStamped
@@ -40,6 +42,7 @@ YESIL = (0.2, 1.0, 0.2)
 SARI = (1.0, 0.9, 0.2)
 BEYAZ = (1.0, 1.0, 1.0)
 MOR = (0.75, 0.35, 1.0)
+KIRMIZI = (1.0, 0.25, 0.2)
 MODE_SOLO = 6                                # SwarmState: inise ayrildi
 
 
@@ -76,6 +79,10 @@ class SuruRviz(Node):
         for i in self.ids:
             self.create_subscription(SwarmState, f'/swarm/uav_{i}/state', self.on_state, qos_profile_sensor_data)
         self.create_subscription(String, '/swarm/mission', lambda m: setattr(self, 'status', m.data), 10)
+        # engel raporlari (move_drone engel.hpp): engelin yeri kirmizi, drone'un ustunde neden / ne yapiyor
+        self.engel = {}                      # drone -> (rapor, alinma ani)
+        for i in self.ids:
+            self.create_subscription(String, f'/uav_{i}/engel', lambda m, i=i: self.on_engel(i, m), 10)
         self.create_subscription(String, '/swarm/event', self.on_event, 10)
         self.create_subscription(String, '/swarm/handover', lambda m: self.released.add(int(m.data.split('_')[-1]))
                                  if m.data.startswith('uav_') else None, 10)
@@ -219,6 +226,41 @@ class SuruRviz(Node):
         return max(set(votes), key=votes.count) if votes else self.a.leader
 
     # ---- cizim --------------------------------------------------------------------
+    def on_engel(self, i, m):
+        try:
+            r = json.loads(m.data)
+        except ValueError:
+            return
+        eski = self.engel.get(i)
+        if eski and time.monotonic() - eski[1] < 1.0 and r.get('t', 0.0) < eski[0].get('t', 0.0):
+            return                                   # iki kaynak ust uste: yeni olan kazanir
+        self.engel[i] = (r, time.monotonic())
+
+    def engel_markers(self, arr):
+        """engel noktalari (kirmizi kure) ve drone'dan engele cizgi (aciklama Suru Gorev panelinde)"""
+        for i in self.ids:
+            r, t = self.engel.get(i, (None, 0.0))
+            s = self.state.get(i)
+            aktif = bool(r and r.get('var') and time.monotonic() - t < 2.0 and s is not None)
+            noktalar = [e['nokta'] for e in (r.get('engeller', []) if aktif else []) if e.get('nokta')]
+            for k in range(4):
+                sp = self.marker('engel_nokta', i * 10 + k, Marker.SPHERE, KIRMIZI, 0.85)
+                ln = self.marker('engel_cizgi', i * 10 + k, Marker.LINE_LIST, KIRMIZI, 0.9)
+                if k < len(noktalar):
+                    x, y, z = noktalar[k]
+                    sp.pose.position = Point(x=x, y=y, z=z)
+                    sp.scale.x = sp.scale.y = sp.scale.z = 0.8
+                    ln.scale.x = 0.12
+                    ln.points = [Point(x=s.p.x, y=s.p.y, z=s.p.z), Point(x=x, y=y, z=z)]
+                else:
+                    sp.action = Marker.DELETE
+                    ln.action = Marker.DELETE
+                arr.markers += [sp, ln]
+            # engel yazisi RViz'de gosterilmez (Suru Gorev panelinde 'Neden alcalmiyor?'); eskisi silinir
+            tx = self.marker('engel_yazi', i, Marker.TEXT_VIEW_FACING, KIRMIZI)
+            tx.action = Marker.DELETE
+            arr.markers.append(tx)
+
     def marker(self, ns, mid, mtype, color, alpha=1.0):
         mk = Marker()
         mk.header.frame_id = 'map'
@@ -236,11 +278,11 @@ class SuruRviz(Node):
             col = YESIL if i in self.released else (MOR if solo else (TURUNCU if i == self.leader() else MAVI))
             mk = self.marker('drone', i, Marker.SPHERE, col)
             mk.pose.position = Point(x=s.p.x, y=s.p.y, z=s.p.z)
-            mk.scale.x = mk.scale.y = mk.scale.z = 3.0
+            mk.scale.x = mk.scale.y = mk.scale.z = 1.0                  # x500 ~0.6 m
             arr.markers.append(mk)
             tx = self.marker('etiket', i, Marker.TEXT_VIEW_FACING, BEYAZ)
-            tx.pose.position = Point(x=s.p.x, y=s.p.y + 4.0, z=s.p.z + 3.0)
-            tx.scale.z = 4.0
+            tx.pose.position = Point(x=s.p.x, y=s.p.y + 1.2, z=s.p.z + 1.5)
+            tx.scale.z = 1.5
             role = ' (iniste)' if i in self.released else (' (inise ayrildi)' if solo else
                                                            (' lider' if i == self.leader() else ''))
             bat = f'  %{self.batarya[i]}' if i in self.batarya else ''
@@ -249,7 +291,7 @@ class SuruRviz(Node):
             arr.markers.append(tx)
             if len(self.trail[i]) > 1:
                 ln = self.marker('iz', i, Marker.LINE_STRIP, col, 0.6)
-                ln.scale.x = 0.6
+                ln.scale.x = 0.25
                 ln.points = list(self.trail[i])
                 arr.markers.append(ln)
             t = TransformStamped()
@@ -261,7 +303,7 @@ class SuruRviz(Node):
             t.transform.rotation.w = math.cos(s.psi / 2.0)
             self.tf.sendTransform(t)
         links = self.marker('baglanti', 0, Marker.LINE_LIST, SARI, 0.7)
-        links.scale.x = 0.4
+        links.scale.x = 0.15
         for c, s in self.state.items():
             if c in self.released or s.mode == MODE_SOLO:
                 continue
@@ -288,17 +330,17 @@ class SuruRviz(Node):
             arr.markers.append(ring)
             rt = self.marker('hedef', 2, Marker.TEXT_VIEW_FACING, TURUNCU)
             rt.pose.position = Point(x=x, y=y + r + 4.0, z=1.0)
-            rt.scale.z = 4.0
+            rt.scale.z = 1.5
             rt.text = f"inis baslama cemberi: UGV'ye {r:g} m"
             arr.markers.append(rt)
         for k, (x, y, z, d) in self.descent.items():
             dm = self.marker('alcalma', 2 * k, Marker.CUBE, SARI)
             dm.pose.position = Point(x=x, y=y, z=z)
-            dm.scale.x = dm.scale.y = dm.scale.z = 2.0
+            dm.scale.x = dm.scale.y = dm.scale.z = 1.0
             arr.markers.append(dm)
             dt = self.marker('alcalma', 2 * k + 1, Marker.TEXT_VIEW_FACING, SARI)
-            dt.pose.position = Point(x=x, y=y - 5.0, z=z)
-            dt.scale.z = 4.0
+            dt.pose.position = Point(x=x, y=y - 2.0, z=z)
+            dt.scale.z = 1.5
             dt.text = f'uav_{k} alcalmaya basladi ({d:.0f} m kala)'
             arr.markers.append(dt)
         for k, (u, durum) in self.hedef.items():       # inise ayrilan / inen drone -> hedef UGV'si
@@ -319,6 +361,7 @@ class SuruRviz(Node):
             st.text = self.status
             arr.markers.append(st)
         self.ugv_markers(arr)
+        self.engel_markers(arr)
         self.pub.publish(arr)
 
 

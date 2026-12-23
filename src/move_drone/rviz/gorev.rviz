@@ -38,6 +38,10 @@ Panels:
     Y1: -1
   - Class: ugv_formasyon_panel/SuruGorev
     Name: Suru Gorev
+  - Class: ugv_formasyon_panel/SuruFormasyon
+    Name: Suru Formasyon
+  - Class: ugv_formasyon_panel/DemoPanel
+    Name: Demo Senaryolari
 Visualization Manager:
   Class: ""
   Displays:
@@ -678,7 +682,11 @@ Visualization Manager:
         X: 0
         Y: 0
 Window Geometry:
+  Demo Senaryolari:
+    collapsed: false
   Suru Gorev:
+    collapsed: false
+  Suru Formasyon:
     collapsed: false
   UGV Formasyon:
     collapsed: false

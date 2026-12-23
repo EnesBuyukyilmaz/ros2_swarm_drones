@@ -66,7 +66,14 @@ T_BEKLEME = 7200.0        # [s] UGV'ye hedef verilmesi beklenir
 T_YAKLASMA = 1800.0       # UGV durup yeniden hedef verilebilir; uzun tutuldu
 UGV_HAREKET_SURE = 1.0    # [s] UGV bu kadar kesintisiz hareket ederse yaklasma baslar
 T_UGV_INIS = 300.0
+SEKILLER = {'v': 'V', 'line': 'duz cizgi (yan yana)', 'column': 'sutun (arka arkaya)', 'circle': 'daire'}
+MOD_ADI = {0: 'yerde', 1: 'asili', 2: 'formasyonda', 3: 'iniyor', 4: 'eve donuyor', 5: 'drone_mission',
+           6: 'inise ayrildi'}
 KONUM_ARALIK = 8.0         # senaryo inis: secilen noktada drone'lar arasi [m]
+KALKIS_ONAY_YUKSEKLIK = 2.0  # kalkan drone UGV'nin (pad'in) bu kadar ustunde: UGV'ye devam onayi [m]
+UGV_PAD_YUKSEKLIK = 0.6      # UGV GPS yuksekliginden pad ust yuzeyine [m] (A200 + pad)
+T_UGV_BEKLE = 120.0          # kalkis onayi en fazla bu kadar beklenir, sonra UGV'ler yine de devam [s]
+T_EV_GOREV = 420.0           # eve donus (pad'den kalkis dahil) en fazla [s]
 TAG_PENCERE = 0.5         # drone_mission auto_landing_tag_window
 TAG_ADET = 3              # drone_mission auto_landing_min_detections
 UGV_MIN_HIZ = 0.3         # drone_mission auto_landing_min_ugv_speed
@@ -134,13 +141,15 @@ if '--sadece-plan' in sys.argv:          # gorev.sh: ROS'u yuklemeden plan
 else:
     import rclpy
     from apriltag_msgs.msg import AprilTagDetectionArray
-    from geometry_msgs.msg import PointStamped
+    from geometry_msgs.msg import PointStamped, TwistStamped, Vector3
+    from nav_msgs.msg import Path
+    from rosgraph_msgs.msg import Clock
     from nav2_msgs.action import NavigateToPose
     from nav_msgs.msg import Odometry
     from rclpy.action import ActionClient
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from sensor_msgs.msg import NavSatFix
-    from std_msgs.msg import Bool, String
+    from std_msgs.msg import Bool, Float64, String
     from swarm_interfaces.msg import SwarmState
 
     from suru_test import (DURGUN_HIZ, EV_SURE, EV_TOL, FORMASYON_SURE, FORMASYON_TOL, IRTIFA_TOL, KALKIS_SURE,
@@ -197,6 +206,10 @@ class SuruGorev(SuruTest):
                                      lambda m, L=L: self.on_mission_phase(L, m), latched)
             self.create_subscription(String, f'/landing/uav_{L.k}/durum_detay',
                                      lambda m, L=L: self.on_detay(L, m), 10)
+            # engel raporu (formation_agent inise alcalirken, drone_mission iniste): insan icin
+            # neden alcalmiyor, engel nerede, ne yapiyor, ne zaman devam eder (move_drone engel.hpp)
+            self.create_subscription(String, f'/uav_{L.k}/engel',
+                                     lambda m, L=L: self.on_engel(L, m), 10)
             self.create_subscription(Bool, f'/landing/uav_{L.k}/server_ready',
                                      lambda m, L=L: setattr(L, 'server_ready', bool(m.data)), latched)
             # UGV egimi (egim_bekci.py): inise uygun degilse drone_mission 15 m'de bekler; burada bildirilir
@@ -216,7 +229,25 @@ class SuruGorev(SuruTest):
         self.mission_pub = self.create_publisher(String, '/swarm/mission', 10)
         self.create_timer(1.0, self.publish_status)
         # elle yonetim (RViz 'Suru Gorev' paneli): /suru_gorev/komut -> kalkis | dur | devam | inis | eve_don
+        # UGV'ler: IMU acilari (egim_bekci /<ns>/imu_aci), kalkista bekletme
+        self.ugv_aci = {}                        # ns -> (roll, pitch, yaw) [derece]
+        self.ugv_egim = {}                       # ns -> toplam egim [derece] (egim_bekci /<ns>/egim, ortalamali)
+        for ns, _tag, _f, _l in ugv_listesi(a.ugvs):
+            self.create_subscription(Float64, f'/{ns}/egim', lambda m, ns=ns: self.ugv_egim.__setitem__(
+                ns, m.data), 10)
+            self.create_subscription(Vector3, f'/{ns}/imu_aci', lambda m, ns=ns: self.ugv_aci.__setitem__(
+                ns, (m.x, m.y, m.z)), 10)
+        self.ugv_bekle = None                    # kalkista UGV'ler bekliyor: {'t': baslangic, 'k': [drone id]}
+        self.ugv_dur_pub = self.create_publisher(TwistStamped, a.ugv_ns + '/joy_teleop/cmd_vel', 10)
+        self.son_yol_hedef = None                # Nav2'nin son yolunun ucu (x, y, yaw): UGV birakilinca yeniden
+        self.create_subscription(Path, a.ugv_ns + '/plan', self.on_nav_plan, 10)
+        self.create_timer(0.05, self.ugv_dur_yayinla)
+        # ROS kesfi /clock yayincisini kacirabiliyor (cok surec ayni anda): gelmezse 5 s'de bir yeniden abone
+        self.saat_sub = None
+        self.create_timer(5.0, self.saat_kontrol)
         self.kalkis_istendi = not a.manuel
+        self.engeller = {}                       # id -> (yatay|asagi, mesafe, alttaki nesne yuksekligi): formation_agent
+        self.sekil = a.shape.lower()
         self.duraklatildi = False
         self.inis_zorla = False
         self.hazirlik_bad = []
@@ -328,6 +359,19 @@ class SuruGorev(SuruTest):
         if len(parts) >= 3 and parts[1] == 'yeni_lider':
             self.cur_leader = int(parts[2])
             self.say(f'suru yeni liderini secti: uav_{self.cur_leader}')
+        if len(parts) >= 2 and parts[1] in ('engel', 'engel_yok') and parts[0].startswith('uav_'):
+            k = int(parts[0][4:])
+            if parts[1] == 'engel':
+                mes = float(parts[2]) if len(parts) > 2 else float('nan')
+                tur = parts[3] if len(parts) > 3 else 'asagi'
+                yuk = float(parts[4]) if len(parts) > 4 else float('nan')
+                self.engeller[k] = (tur, mes, yuk)
+                self.say(f'uav_{k} ENGEL ({"yatayda" if tur == "yatay" else "altinda"} {mes:.1f} m'
+                         + (f', zeminden {yuk:.1f} m yuksek' if tur == 'asagi' and yuk == yuk else '') + '): '
+                         + ('engele dogru gidilmiyor, yukseliyor' if tur == 'yatay' else 'alcalma durdu, hedefe yatayda devam'))
+            else:
+                if self.engeller.pop(k, None) is not None:
+                    self.say(f'uav_{k} engel gecildi: alcalmaya devam')
         if len(parts) >= 2 and parts[1] == 'ugv_near':
             k = int(parts[0][4:])
             for L in self.plan:
@@ -366,7 +410,11 @@ class SuruGorev(SuruTest):
                'INISLER': f'INISLER: {inis}',
                'YENI_LIDER': f'YENI LIDER: uav_{self.cur_leader}, formasyon kuruluyor',
                'ESKORT': f'ESKORT: lider uav_{self.cur_leader}, UGV\'ye eslik',
-               'EVE_DONUS': 'EVE DONUS', 'INIS': 'INIS: kalkis noktalarina',
+               'EVE_DONUS': ('EVE DONUS: suru toplaniyor (herkes formasyona oturuyor)'
+                             if getattr(self, 'eve_suru', False) and getattr(self, 'eve_asama', '') == 'topla' else
+                             'EVE DONUS: suru formasyonda eve gidiyor' if getattr(self, 'eve_suru', False) else
+                             'EVE DONUS'),
+               'INIS': 'INIS: kalkis noktalarina',
                'ACIL_INIS': 'ACIL INIS'}.get(self.phase, self.phase)
         if d == d:
             txt += f" | UGV'ye {d:.0f} m"
@@ -380,12 +428,15 @@ class SuruGorev(SuruTest):
         if self.result is not None:
             return
         now = time.monotonic()
-        lost = [i for i in self.active + sorted(self.solo) if i not in self.seen or now - self.seen[i] >= 1.0]
+        # yerde motorlari kapali drone'un agent'i durumu ara ara yayinlamaz: kopukluk sayilmaz
+        lost = [i for i in self.active + sorted(self.solo) if (i not in self.seen or now - self.seen[i] >= 1.0)
+                and not (i in self.last and not self.last[i].armed)]
         if self.phase != 'HAZIRLIK' and lost:
             return self.fail(f'uav_{lost} mesaj gelmiyor (agent ya da PX4 kapandi mi?)')
         if self.duraklatildi:                    # 'dur': asama ilerlemez, sure islemez
             self.phase_wall += 0.1
             return
+        self.katilanlari_izle()
         getattr(self, 'phase_' + self.phase)()
 
     def follower_errors(self):
@@ -623,7 +674,7 @@ class SuruGorev(SuruTest):
             self.next_report += RAPOR_ARALIK
             self.say('inisler: ' + ' | '.join(self.lander_line(L) for L in self.plan)
                      + f' | UGV {self.ugv_speed:.1f} m/s')
-        if all(L.durum in ('indi', 'basarisiz') for L in self.plan):
+        if all(L.durum in ('indi', 'basarisiz', 'katildi', 'katiliyor') for L in self.plan):
             self.say(f'butun inisler tamam ({len(self.plan)} drone). Kalan suru: '
                      + (', '.join(f'uav_{i}' for i in self.active) or 'yok'))
             return self.done() if not self.active else self.enter('YENI_LIDER')
@@ -637,6 +688,33 @@ class SuruGorev(SuruTest):
         except ValueError:
             pass
 
+    def on_engel(self, L, m):
+        try:
+            r = json.loads(m.data)
+        except ValueError:
+            return
+        if (getattr(L, 'engel_rapor', None) is not None and time.monotonic() - L.engel_t < 1.0
+                and r.get('t', 0.0) < L.engel_rapor.get('t', 0.0)):
+            return                                # iki kaynak ust uste: yeni olan kazanir
+        onceki = self.engel_raporu(L)
+        L.engel_rapor = r
+        L.engel_t = time.monotonic()
+        simdi = self.engel_raporu(L)
+        # gorev gunlugu: durum degisince bir kez (formation_agent'inkiler /swarm/event ile zaten yaziliyor)
+        if 'drone_mission' in r.get('kaynak', ''):
+            if simdi and (not onceki or onceki['baslik'] != simdi['baslik']):
+                self.say(f"uav_{L.k} {simdi['baslik']}: " + ' '.join(simdi['nedenler'][:1]) + f" {simdi['yapilan']}")
+            elif onceki and not simdi:
+                self.say(f'uav_{L.k}: engel / bekleme nedeni kalmadi, inise devam')
+
+    def engel_raporu(self, L):
+        """son engel raporu (2 s'den tazeyse ve bir neden varsa): baslik, nedenler, yapilan, devam"""
+        r = getattr(L, 'engel_rapor', None)
+        if not r or not r.get('var') or time.monotonic() - getattr(L, 'engel_t', 0.0) > 2.0:
+            return None
+        return {'baslik': r.get('baslik', ''), 'nedenler': [e.get('cumle', '') for e in r.get('engeller', [])],
+                'yapilan': r.get('yapilan', ''), 'devam': r.get('devam', ''), 'kaynak': r.get('kaynak', '')}
+
     def lander_aciklama(self, L):
         """panel: bu inen drone su an ne yapiyor / neyi bekliyor"""
         if L.durum in ('iniyor', 'indi', 'basarisiz') and L.detay and time.monotonic() - L.detay_t < 3.0:
@@ -644,6 +722,15 @@ class SuruGorev(SuruTest):
         if L.durum in ('iniyor', 'indi', 'basarisiz'):
             return f'drone_mission: {L.faz} (ayrinti gelmiyor)'
         m = self.last.get(L.k)
+        if L.durum == 'katiliyor':
+            return (f"UGV'den kalkiyor: z {m.p.z:.1f} m (hedef {self.a.altitude:g} m), arm {'var' if m.armed else 'yok'}"
+                    if m is not None else "UGV'den kalkiyor")
+        if L.durum == 'katildi':
+            if m is None:
+                return 'suruye katildi'
+            return {SwarmState.MODE_FORMATION: f'suruyle ucuyor (formasyon, slota {m.target_err:.1f} m)',
+                    SwarmState.MODE_HOVER: f'havada bekliyor / noktaya gidiyor ({m.target_err:.1f} m)'}.get(
+                        m.mode, f'suruye katildi (mod {m.mode})')
         if m is None or self.ugv is None:
             return 'konum / UGV GPS bekleniyor'
         if L.durum == 'plan':
@@ -653,6 +740,13 @@ class SuruGorev(SuruTest):
         hx, hy = self.target_of(L)
         dh = math.hypot(hx - m.p.x, hy - m.p.y)
         hedef_z = self.ugv['u'] + self.a.observe_height
+        if L.k in self.engeller:
+            tur, mes, yuk = self.engeller[L.k]
+            if tur == 'yatay':
+                return (f'ENGEL (agac?): yatayda {mes:.1f} m: engele dogru gidilmiyor, yukseliyor '
+                        f'(z {m.p.z:.1f} m, noktaya {dh:.0f} m)')
+            return (f'ENGEL (agac?): altinda {mes:.1f} m\'de zeminden {yuk:.1f} m yuksek nesne: alcalmiyor, '
+                    f'hedefe yatayda gidiyor (z {m.p.z:.1f} m, hedef {self.a.observe_height:g} m, noktaya {dh:.0f} m)')
         tags = self.recent_tags(L)
         if abs(m.p.z - hedef_z) >= GOZLEM_TOL:
             return (f'UGV\'ye GPS ile yoneliyor: bekleme noktasina {dh:.0f} m, z {m.p.z:.1f} m '
@@ -684,7 +778,7 @@ class SuruGorev(SuruTest):
         moving = self.ugv_speed > UGV_MIN_HIZ
         ugv_ok = True                    # UGV hareket etmese de: tag gorulunce iner (MATLAB duran UGV'ye de planlar)
         bad = self.lander_ready(L)
-        onceki = [o for o in self.plan[:L.sira] if o.durum not in ('indi', 'basarisiz')]   # serial: once bunlar bitmeli
+        onceki = [o for o in self.plan[:L.sira] if o.durum not in ('indi', 'basarisiz', 'katildi', 'katiliyor')]   # serial: once bunlar bitmeli
         if not self.a.paralel and onceki:
             if lowered and tags >= TAG_ADET:
                 self.say_once(f'sira_{L.k}', f'uav_{L.k} 15 m\'de hazir, sirasini bekliyor '
@@ -725,8 +819,9 @@ class SuruGorev(SuruTest):
             return
         if self.sim - L.t['devir'] > 3.0 and L.faz == 'SURU_BEKLE':
             return self.fail(f'uav_{L.k} drone_mission devri almadi (hala SURU_BEKLE)')
-        if self.sim - L.t['devir'] > T_UGV_INIS:
-            self.fail(f'uav_{L.k} inisi tamamlanmadi (drone_mission: {L.faz})')
+        if self.sim - L.t['devir'] > T_UGV_INIS:       # drone_mission basarili olana kadar yeniden dener: gorev bitmez
+            self.say_once(f'uzun_inis_{L.k}', f'uav_{L.k} {T_UGV_INIS:.0f} s\'dir inemedi (drone_mission: {L.faz}); '
+                          'yeniden denemeye devam ediyor')
 
     def say(self, text):
         super().say(text)
@@ -761,6 +856,10 @@ class SuruGorev(SuruTest):
                 return self.say('devam: suru duraklatilmamis')
             self.duraklatildi = False
             self.resume_phase()
+        elif k == 'inis' and self.yeniden_inis_adaylari():
+            if self.duraklatildi:
+                return self.say('inis: suru duraklatildi; once devam')
+            self.yeniden_inis()
         elif k == 'inis' and self.a.senaryo == 'inis':
             # once secilen noktaya gidilmeli; inis ancak oraya varinca baslar
             if self.phase == 'KONUM' and self.konumda and not self.duraklatildi:
@@ -776,6 +875,19 @@ class SuruGorev(SuruTest):
                 return self.say(f'inis: yalnizca YAKLASMA\'da (simdi {self.phase}' + (', duraklatildi' if self.duraklatildi else '') + ')')
             self.inis_zorla = True
             self.say('KOMUT inis: inisler UGV mesafesi beklenmeden basliyor')
+        elif k.startswith('kalk ') or k == 'kalk':
+            try:
+                ids = [int(x) for x in k.split()[1:]]
+            except ValueError:
+                return self.say("kalk: 'kalk <id> [id ...]' bekleniyor")
+            self.kalk_katil(ids)
+        elif k.startswith('sekil'):
+            ad = k.split()[1] if len(k.split()) > 1 else ''
+            if ad not in SEKILLER:
+                return self.say(f"sekil: '{ad}' bilinmiyor ({', '.join(SEKILLER)})")
+            self.sekil = ad
+            self.send(f'shape {ad}')
+            self.say(f'KOMUT sekil: suru formasyonu -> {SEKILLER[ad]}')
         elif k == 'geri_don':
             if not self.donus_hazir():
                 return self.say("geri_don: yalnizca iniş senaryosunda, butun inisler bitince (indi / basarisiz)")
@@ -783,19 +895,7 @@ class SuruGorev(SuruTest):
         elif k == 'eve_don':
             if not havada or self.phase in ('EVE_DONUS', 'INIS'):
                 return self.say('eve_don: yok sayildi')
-            self.duraklatildi = False
-            for L in self.plan:
-                if L.durum == 'iniyor' and L.faz not in ('INDI', 'INIS_BASARISIZ'):
-                    self.drone_cmd(L, 'ugv_ust')               # drone_mission'daki: UGV'nin ustunde bekler
-                elif L.durum in ('alcaliyor', 'bekliyor', 'plan'):
-                    L.durum = 'iptal'
-            self.active = self.active + [i for i in sorted(self.solo) if all(
-                L.k != i or L.durum == 'iptal' for L in self.plan)]
-            self.solo = {i for i in self.solo if i not in self.active}
-            self.send('home')
-            self.say('KOMUT eve_don: havadaki suru kalkis noktasina donup inecek')
-            self.next_report = 0.0
-            self.enter('EVE_DONUS')
+            self.eve_don()
         else:
             self.say(f"bilinmeyen komut '{m.data}' (kalkis, dur, devam, inis, eve_don)")
 
@@ -811,6 +911,218 @@ class SuruGorev(SuruTest):
         if self.phase == 'KONUM':
             return "secilen noktadalar: 'Inisi baslat' (ya da yeni nokta secin)"
         return ''
+
+    def ugv_tablosu(self):
+        """panel: her UGV'nin IMU acilari, inise uygunlugu, eslesen drone'u, kalkis beklemesi"""
+        out = []
+        bekleyen = set(self.ugv_bekle['k']) if self.ugv_bekle else set()
+        for ns, tag, _f, _l in ugv_listesi(self.a.ugvs):
+            r, p, y = self.ugv_aci.get(ns, (None, None, None))
+            L = next((o for o in self.plan if o.ugv == ns), None)
+            durum = ''
+            if self.ugv_bekle is not None:
+                onay = sum(1 for o in self.plan if o.k in bekleyen and o.t.get('ugv_onay'))
+                durum = f'kalkis icin bekliyor ({onay}/{len(bekleyen)} onay)'
+            out.append({'ugv': ns, 'tag': tag, 'roll': r, 'pitch': p, 'yaw': y, 'egim': self.ugv_egim.get(ns),
+                        'uygun': getattr(L, 'ugv_uygun', True) if L else True,
+                        'drone': f'uav_{L.k}' if L else '-', 'durum': durum})
+        return out
+
+    def lander_engeller(self, L):
+        """panel 'Engel' sutunu: bu inen drone'un inisini su an engelleyen / degistiren durumlar"""
+        rapor = self.engel_raporu(L)
+        if rapor:
+            return [rapor['baslik'] + ': ' + n for n in rapor['nedenler']] or [rapor['baslik']]
+        if L.durum in ('iniyor', 'indi', 'basarisiz') and L.detay and time.monotonic() - L.detay_t < 3.0:
+            return L.detay.get('engeller', [])
+        e = []
+        if L.k in self.engeller:
+            tur, mes, yuk = self.engeller[L.k]
+            e.append(f'yatayda engel {mes:.1f} m: yukseliyor' if tur == 'yatay' else
+                     f'altinda engel var ({mes:.1f} m, zeminden {yuk:.1f} m yuksek): irtifa korunuyor')
+        if not getattr(L, 'ugv_uygun', True):
+            e.append('landing pad egimli (UGV egimi > 10 derece): inis bekletiliyor')
+        return e
+
+    def suru_tablosu(self):
+        """panel: her drone'un rolu, modu, lidere uzakligi, slot hatasi, irtifasi, engel durumu"""
+        out = []
+        Ld = self.last.get(self.cur_leader)
+        inen = {L.k: L for L in self.plan}
+        for i in self.ids:
+            m = self.last.get(i)
+            if m is None:
+                out.append({'uav': i, 'rol': '-', 'mod': 'veri yok'})
+                continue
+            if i == self.cur_leader and i in self.active:
+                rol = 'lider'
+            elif i in self.active:
+                rol = 'takipci'
+            elif i in inen:
+                rol = 'inen (' + inen[i].durum + ')'
+            else:
+                rol = '-'
+            mes = (math.dist((m.p.x, m.p.y, m.p.z), (Ld.p.x, Ld.p.y, Ld.p.z))
+                   if Ld is not None and i != self.cur_leader else None)
+            e = self.engeller.get(i)
+            out.append({'uav': i, 'rol': rol, 'mod': MOD_ADI.get(m.mode, str(m.mode)),
+                        'lidere': mes, 'slot_hata': m.target_err if m.mode == SwarmState.MODE_FORMATION else None,
+                        'z': m.p.z - (self.ugv['u'] if self.ugv else 0.0),
+                        'engel': (f'{"yatay" if e[0] == "yatay" else "altinda"} {e[1]:.1f} m' if e else '')})
+        return out
+
+    def inmis(self):
+        """UGV'ye inmis (ya da inisi basarisiz kalip yerde olan) ve yeniden kalkabilecek drone'lar"""
+        return [L for L in self.plan if L.durum in ('indi', 'basarisiz')]
+
+    def kalk_katil(self, ids):
+        """secilen inmis drone'lar UGV'den kalkip suruye katilir: drone_mission birakir, formation_agent devralir,
+        takeoff <id>; irtifaya varinca 'katil <id>' (formasyondaki suru varsa ona katilir, yoksa yerinde bekler)"""
+        if self.result is not None:
+            return self.say('kalk: gorev bitti (basarisiz); yeniden baslatin')
+        secilen = [L for L in self.inmis() if L.k in ids]
+        if not secilen:
+            return self.say('kalk: secilenler arasinda inmis drone yok (' + ', '.join(f'uav_{i}' for i in ids) + ')')
+        for L in secilen:
+            self.drone_cmd(L, 'birak')
+            self.send(f'devral {L.k}')
+            L.durum = 'katiliyor'
+            L.t = {'katil_istek': time.monotonic()}
+            L.detay = {}
+            if L.k not in self.active:
+                self.active.append(L.k)
+        self.publish_plan()
+        # UGV'ler yollarinda bekler: kalkan drone'lar UGV'lerinin 2 m ustune cikip onay verince devam
+        onceki = self.ugv_bekle['k'] if self.ugv_bekle else []
+        self.ugv_bekle = {'t': time.monotonic(), 'k': onceki + [L.k for L in secilen if L.k not in onceki],
+                          'kilit_once': self.kilit}
+        if not self.kilit:
+            self.kilit = True
+            self.kilit_pub.publish(Bool(data=True))
+        self.say('KOMUT kalk: ' + ', '.join(f'uav_{L.k}' for L in secilen) + ' UGV\'den kalkip suruye katilacak; '
+                 "UGV'ler kalkis icin yollarinda bekliyor (drone'lar 2 m yukseldikce onay verir)")
+
+    def saat_kontrol(self):
+        if self.sim is not None:
+            return
+        if self.saat_sub is not None:
+            self.destroy_subscription(self.saat_sub)
+        self.saat_sub = self.create_subscription(Clock, '/clock', self.on_clock, qos_profile_sensor_data)
+        self.say('/clock gelmiyor: abonelik yeniden kuruldu (ROS kesfi kacirmis olabilir)')
+
+    def on_nav_plan(self, m):
+        if len(m.poses) >= 2:
+            a, b = m.poses[-2].pose.position, m.poses[-1].pose.position
+            self.son_yol_hedef = (b.x, b.y, math.atan2(b.y - a.y, b.x - a.x))
+
+    def ugv_dur_yayinla(self):
+        """UGV'ler kalkis icin beklerken lider UGV'ye surekli sifir hiz (joystick kanali Nav2'den oncelikli;
+        takipciler lider durup kilit acikken bekler)"""
+        if self.ugv_bekle is None:
+            return
+        m = TwistStamped()
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.header.frame_id = 'base_link'
+        self.ugv_dur_pub.publish(m)
+
+    def kalkis_onaylari(self):
+        """kalkan drone'lar UGV'lerinin 2 m ustunde mi (drone GPS'li konum - UGV GPS yuksekligi)"""
+        if self.ugv_bekle is None:
+            return
+        onay, bek = [], []
+        for k in self.ugv_bekle['k']:
+            L = next((o for o in self.plan if o.k == k), None)
+            m = self.last.get(k)
+            ust = (m.p.z - self.ugv_u() - UGV_PAD_YUKSEKLIK) if m is not None else -1.0
+            if L is not None and (L.t.get('ugv_onay') or (m is not None and m.armed and ust >= KALKIS_ONAY_YUKSEKLIK)):
+                if not L.t.get('ugv_onay'):
+                    L.t['ugv_onay'] = time.monotonic()
+                    self.say(f'uav_{k} {L.ugv}\'nin {ust:.1f} m ustunde: {L.ugv}\'ye devam onayi')
+                onay.append(k)
+            else:
+                bek.append(f'uav_{k} ({ust:.1f} m)' if m is not None else f'uav_{k}')
+        zaman = time.monotonic() - self.ugv_bekle['t'] > T_UGV_BEKLE
+        if not bek or zaman:
+            self.say(("UGV'ler devam ediyor: kalkan drone'larin hepsi onay verdi (" + ', '.join(f'uav_{k}' for k in onay) + ')')
+                     if not bek else f"UGV'ler {T_UGV_BEKLE:.0f} s beklendi, onay vermeyen: {', '.join(bek)}; yine de devam")
+            kilit_once = self.ugv_bekle['kilit_once']
+            self.ugv_bekle = None
+            if not kilit_once and self.kilit:
+                self.kilit = False
+                self.kilit_pub.publish(Bool(data=False))
+            self.ugv_hedefe_devam()
+
+    def ugv_hedefe_devam(self):
+        """UGV durdurulunca Nav2 hedefi ilerleme yok diye iptal olabilir: son hedef yeniden gonderilir"""
+        hedef = self.ugv_goal or self.son_yol_hedef
+        if hedef is None:
+            return self.say("UGV hedefi bilinmiyor: gerekirse RViz'den yeniden 'Nav2 Goal' verin")
+        x, y = hedef[0], hedef[1]
+        yaw = hedef[2] if self.ugv_goal is None else math.radians(hedef[2])
+        g = NavigateToPose.Goal()
+        g.pose.header.frame_id = 'map'
+        g.pose.pose.position.x, g.pose.pose.position.y = x, y
+        g.pose.pose.orientation.z, g.pose.pose.orientation.w = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+        self.nav.send_goal_async(g).add_done_callback(self.on_goal_response)
+        self.say(f'UGV hedefi yeniden gonderildi ({x:.1f}, {y:.1f})')
+
+    def katilanlari_izle(self):
+        """her adimda: katilmakta olan drone'larin kalkisi ve suruye katilmasi"""
+        self.kalkis_onaylari()
+        for L in self.plan:
+            if L.durum != 'katiliyor':
+                continue
+            m = self.last.get(L.k)
+            bekleme = time.monotonic() - L.t['katil_istek']
+            # devral islensin (2 s) ve UGV dursun (en fazla 10 s): hareket eden aractan kalkilmaz
+            if 'takeoff' not in L.t and bekleme > 2.0 and (self.ugv_speed < 0.1 or bekleme > 10.0):
+                L.t['takeoff'] = time.monotonic()
+                self.send(f'takeoff {L.k}')               # devral islendikten sonra
+            elif 'takeoff' in L.t and m is not None and m.armed and abs(m.p.z - self.a.altitude) < 2.0:
+                suru = [i for i in self.active if i != L.k and i in self.last
+                        and self.last[i].mode == SwarmState.MODE_FORMATION]
+                if suru:
+                    self.send(f'katil {L.k}')
+                    self.say(f'uav_{L.k} {self.a.altitude:g} m\'de: suruye katiliyor (lider uav_{self.cur_leader})')
+                elif getattr(self, 'baslangic', None) and L.k in self.baslangic:
+                    x, y, z = self.baslangic[L.k]
+                    self.send(f'git {L.k} {x:.2f} {y:.2f} {z:.2f}')
+                    self.say(f'uav_{L.k} {self.a.altitude:g} m\'de: formasyonda suru yok, inislerin basladigi noktaya gidiyor')
+                else:
+                    self.say(f'uav_{L.k} {self.a.altitude:g} m\'de: formasyonda suru yok, oldugu yerde bekliyor')
+                L.durum = 'katildi'
+                self.publish_plan()
+            elif 'takeoff' in L.t and time.monotonic() - L.t['takeoff'] > 120.0 and not L.t.get('uyari'):
+                L.t['uyari'] = True
+                self.say(f'uav_{L.k} 120 s\'dir kalkamadi (arm {m.armed if m else "?"}; UGV hareket ederken arm gecikebilir)')
+
+    def yeniden_inis_adaylari(self):
+        """inip yeniden suruye katilmis, havada seyir irtifasinda olan plan drone'lari (inis yeniden baslatilabilir)"""
+        if self.result is not None or self.phase not in ('ESKORT', 'YENI_LIDER'):
+            return []
+        return [L for L in self.plan if L.durum == 'katildi' and L.k in self.last and self.last[L.k].armed
+                and self.last[L.k].mode in (SwarmState.MODE_FORMATION, SwarmState.MODE_HOVER)
+                and abs(self.last[L.k].p.z - self.a.altitude) < 3.0]
+
+    def yeniden_inis(self):
+        """suruye yeniden katilmis drone'lar UGV'lerine yeniden iner (ilk inislerle ayni zincir)"""
+        adaylar = self.yeniden_inis_adaylari()
+        for L in adaylar:
+            L.durum = 'sirada'
+            L.t = {}
+            L.tag_times = collections.deque()
+            L.devir_bilgi = None
+            L.detay = {}
+            for a in [a for a in vars(self) if a.startswith('_said_') and a.endswith(f'_{L.k}')]:
+                delattr(self, a)                         # say_once mesajlari yeniden gorunsun
+        self.completed = False
+        self.say('KOMUT inis: ' + ', '.join(f'uav_{L.k} -> {L.ugv}' for L in adaylar)
+                 + f' yeniden iniyor: UGV\'lere GPS ile yoneliyor, {self.a.descend_distance:g} m kala '
+                 f'{self.a.observe_height:g} m\'ye alcalip tag\'i arayacak')
+        for L in adaylar:
+            self.start_landing(L, self.a.observe_height)
+        self.next_report = 0.0
+        self.enter('INISLER')
 
     def donus_hazir(self):
         return (self.a.senaryo == 'inis' and getattr(self, 'baslangic', None) and self.result is None
@@ -860,6 +1172,87 @@ class SuruGorev(SuruTest):
             self.say('donus: kalkis bekleniyor: ' + '; '.join(bek)
                      + ' (UGV hareket ederken arm gecikebilir)')
 
+    def eve_don(self):
+        """butun drone'lar islerini birakir. Formasyonda suru varsa iki asama: TOPLA: suru bulundugu yerde durur
+        ('suru_bekle'), suru disindakiler (inen, pad'deki, ayrilan) kalkip suruye katilir, herkes slotuna oturur;
+        DON: suru birlikte formasyonda eve doner ('home suru': lider kalkis noktasinin ustune) ve formasyon
+        seklini bozmadan iner. Formasyonda kimse yoksa her biri kendi dogus noktasina."""
+        suru = [i for i in self.active if i in self.last and self.last[i].armed
+                and self.last[i].mode == SwarmState.MODE_FORMATION]
+        if not suru:
+            return self.eve_don_tek()
+        self.duraklatildi = False
+        self.eve_suru = True
+        self.eve_katil = {}                              # k -> {'pad', 'takeoff', 'git', 'katil'}
+        for i in self.ids:
+            if i in suru:
+                continue
+            L = next((o for o in self.plan if o.k == i), None)
+            m = self.last.get(i)
+            if L is not None and L.durum in ('iniyor', 'indi', 'basarisiz', 'katiliyor'):
+                self.drone_cmd(L, 'birak')               # drone_mission PX4'u birakir
+                self.send(f'devral {L.k}')               # formation_agent geri alir
+            pad = (L is not None and L.durum in ('indi', 'basarisiz')) or m is None or not m.armed
+            self.eve_katil[i] = {'pad': pad, 'takeoff': None, 'git': None, 'katil': 0.0}
+        for L in self.plan:
+            L.durum = 'iptal'
+        self.active = list(self.ids)
+        self.solo = set()
+        self.eve_t0 = time.monotonic()
+        self.eve_son_home = time.monotonic()
+        self.eve_evde_t = None
+        self.eve_asama = 'topla'                         # topla: herkes suruye otursun | don: eve birlikte
+        self.eve_don_t = None
+        pad = [k for k, j in self.eve_katil.items() if j['pad']]
+        if pad:                                          # UGV'ler kalkis icin bekler (2 m onayi)
+            self.ugv_bekle = {'t': time.monotonic(), 'k': list(pad), 'kilit_once': self.kilit}
+            for L in self.plan:
+                L.t.pop('ugv_onay', None)
+            if not self.kilit:
+                self.kilit = True
+                self.kilit_pub.publish(Bool(data=True))
+        self.send('suru_bekle')                          # suru yerinde durur; herkes katilinca 'home suru'
+        self.publish_plan()
+        katil = [k for k in self.eve_katil]
+        self.say("KOMUT eve_don: suru (" + ', '.join(f'uav_{i}' for i in suru) + ") bulundugu yerde duruyor"
+                 + (f"; {', '.join(f'uav_{k}' for k in katil)} islerini birakip suruye katiliyor"
+                    + (f" (UGV'deki {', '.join(f'uav_{k}' for k in pad)} once kalkacak)" if pad else '') if katil else '')
+                 + ". Herkes formasyona oturunca birlikte liderin kalkis noktasina donup formasyon seklinde inecekler")
+        self.next_report = 0.0
+        self.enter('EVE_DONUS')
+
+    def eve_don_tek(self):
+        """formasyonda suru yok: her drone kendi dogus noktasina doner ve iner"""
+        self.duraklatildi = False
+        self.eve_suru = False
+        pad = []
+        for L in self.plan:
+            if L.durum in ('iniyor', 'indi', 'basarisiz', 'katiliyor'):
+                self.drone_cmd(L, 'birak')               # drone_mission PX4'u birakir
+                self.send(f'devral {L.k}')               # formation_agent geri alir
+            m = self.last.get(L.k)
+            if L.durum in ('indi', 'basarisiz') or (m is not None and not m.armed):
+                pad.append(L.k)                          # yerde (pad'de): once kalkis
+            L.durum = 'iptal'
+        self.active = list(self.ids)
+        self.solo = set()
+        self.eve_pad = {k: None for k in pad}            # k -> takeoff gonderilme ani
+        self.eve_t0 = time.monotonic()
+        self.eve_son_home = 0.0
+        if pad:                                          # UGV'ler kalkis icin bekler (2 m onayi)
+            self.ugv_bekle = {'t': time.monotonic(), 'k': list(pad), 'kilit_once': self.kilit}
+            for L in self.plan:
+                L.t.pop('ugv_onay', None)
+            if not self.kilit:
+                self.kilit = True
+                self.kilit_pub.publish(Bool(data=True))
+        self.send('home')
+        self.publish_plan()
+        self.say("KOMUT eve_don: butun drone'lar islerini birakip dogus noktalarina donuyor"
+                 + (f" (UGV'deki {', '.join(f'uav_{k}' for k in pad)} once kalkacak)" if pad else ''))
+        self.next_report = 0.0
+        self.enter('EVE_DONUS')
+
     def resume_phase(self):
         """dur'dan sonra: bulunulan asamanin komutlari yeniden gonderilir"""
         ph = self.phase
@@ -875,6 +1268,9 @@ class SuruGorev(SuruTest):
                     self.send(f'inis {L.k} {L.gf:g} {L.gl:g} {self.a.observe_height:g}')
                 elif L.durum == 'iniyor' and L.faz not in ('INDI', 'INIS_BASARISIZ'):
                     self.drone_cmd(L, 'otonom_inis')
+        elif ph == 'EVE_DONUS' and getattr(self, 'eve_suru', False):
+            self.send('formation')
+            self.send('suru_bekle' if self.eve_asama == 'topla' else 'home suru')
         elif ph == 'EVE_DONUS':
             self.send('home')
         elif ph == 'KONUM':
@@ -893,6 +1289,8 @@ class SuruGorev(SuruTest):
              'ugv_hiz': self.ugv_speed,
              'inisler': [{'uav': L.k, 'ugv': L.ugv, 'durum': L.durum, 'faz': L.faz or '-',
                           'aciklama': self.lander_aciklama(L),
+                          'engeller': self.lander_engeller(L),
+                          'engel_rapor': self.engel_raporu(L),
                           'tag': (L.detay.get('tag', '-') if L.durum in ('iniyor', 'indi') else
                                   ('goruluyor' if self.recent_tags(L) else '-')),
                           'irtifa': (L.detay.get('irtifa') if L.durum in ('iniyor', 'indi') and L.detay else
@@ -903,9 +1301,14 @@ class SuruGorev(SuruTest):
              'satirlar': list(self.satirlar),
              'senaryo': self.a.senaryo,
              'donus_hazir': bool(self.donus_hazir()),
+             'sekil': self.sekil,
+             'ugvler': self.ugv_tablosu(),
+             'suru': self.suru_tablosu(),
+             'inmis': [{'uav': L.k, 'ugv': L.ugv, 'durum': L.durum} for L in self.inmis()],
              'inis_hazir': (not self.duraklatildi and self.result is None
                             and ((self.a.senaryo != 'inis' and self.phase == 'YAKLASMA')
-                                 or (self.a.senaryo == 'inis' and self.phase == 'KONUM' and self.konumda))),
+                                 or (self.a.senaryo == 'inis' and self.phase == 'KONUM' and self.konumda)
+                                 or bool(self.yeniden_inis_adaylari()))),
              'ipucu': self.senaryo_ipucu(),
              'sonuc': '' if self.result is None else str(self.result)}
         if d['ugv_mesafe'] != d['ugv_mesafe']:
@@ -933,7 +1336,7 @@ class SuruGorev(SuruTest):
         ok = (self.cur_leader in self.active
               and all(m.leader_id == self.cur_leader for m in act)
               and all(m.target_err < 1.0 for m in act if m.id != self.cur_leader))
-        if self.held(ok, 3.0) and all(L.durum in ('indi', 'basarisiz') for L in self.plan):
+        if self.held(ok, 3.0) and all(L.durum in ('indi', 'basarisiz', 'katildi', 'katiliyor') for L in self.plan):
             err = self.follower_errors()
             self.say(f'kalanlarin formasyonu oturdu: lider uav_{self.cur_leader}'
                      + (', slot hatalari ' + ' / '.join(f'uav_{i} {v:.2f}' for i, v in err.items()) + ' m' if err else ''))
@@ -953,16 +1356,118 @@ class SuruGorev(SuruTest):
                      + (' | takipci hatasi ' + ' / '.join(f'{v:.2f}' for v in err.values()) + ' m' if err else ''))
 
     def phase_EVE_DONUS(self):
-        act = [self.last[i] for i in self.active]
+        if getattr(self, 'eve_suru', False):
+            return self.eve_suru_adim()
+        simdi = time.monotonic()
+        # pad'deki drone'lar: devral islensin (2 s) ve UGV dursun (en fazla 10 s), sonra kalkis
+        for k, t in getattr(self, 'eve_pad', {}).items():
+            if t is None and simdi - self.eve_t0 > 2.0 and (self.ugv_speed < 0.1 or simdi - self.eve_t0 > 10.0):
+                self.eve_pad[k] = simdi
+                self.send(f'takeoff {k}')
+        # 'home' yerine ulasmayanlara (devir sonrasi, kalkistan sonra) 3 s'de bir yinelenir
+        if simdi - getattr(self, 'eve_son_home', 0.0) > 3.0 and any(
+                self.last[i].armed and self.last[i].mode != SwarmState.MODE_HOME for i in self.active if i in self.last):
+            self.eve_son_home = simdi
+            self.send('home')
+        act = [self.last[i] for i in self.active if i in self.last]
         ok = (all(m.mode == SwarmState.MODE_HOME for m in act)
               and all(m.target_err < EV_TOL and norm(vec(m.v)) < DURGUN_HIZ for m in act))
         if self.held(ok, EV_SURE):
             self.say(f'hepsi kalkis noktasinin ustunde ({self.elapsed():.0f} s). land: dikey iniyorlar')
             self.send('land')
             return self.enter('INIS')
-        if self.timed_out(T_EV):
+        if self.timed_out(T_EV_GOREV):              # UGV'den kalkis + uzak dogus noktasi icin uzun
             self.fail('eve donus tamamlanmadi: ' + ', '.join(
                 f'uav_{i} ({self.last[i].target_err:.1f} m)' for i in self.active if self.last[i].target_err >= EV_TOL))
+
+    def eve_topla(self, act, lider, simdi):
+        """eve donus 1. asama: suru yerinde bekler; herkes formasyonda ve slotuna oturunca (3 s) eve birlikte"""
+        hepsi_formasyonda = (bool(act) and len(lider) == 1
+                             and all(m.armed and m.mode == SwarmState.MODE_FORMATION for m in act))
+        oturdu = hepsi_formasyonda and all(m.target_err < 1.0 and norm(vec(m.v)) < 2 * DURGUN_HIZ
+                                          for m in act if m.leader_id != m.id)
+        if self.elapsed() >= self.next_report:
+            self.next_report += RAPOR_ARALIK
+            self.say('eve donus (suru toplaniyor): ' + ' | '.join(
+                f'uav_{m.id} {MOD_ADI.get(m.mode, m.mode)}'
+                + ('' if m.leader_id == m.id or m.mode != SwarmState.MODE_FORMATION else f' slot {m.target_err:.1f} m')
+                for m in act))
+        sure = simdi - self.eve_t0
+        # yedek: 3 dk'da oturmadiysa formasyondakilerle yola cik (geride kalan 'katil' ile yetisir)
+        if self.held(oturdu, 3.0) or (sure > 180.0 and hepsi_formasyonda) or sure > 300.0:
+            disari = [m.id for m in act if m.mode != SwarmState.MODE_FORMATION]
+            self.say(f'suru toplandi ({sure:.0f} s): herkes formasyonda, birlikte liderin kalkis noktasina donuluyor'
+                     if oturdu else
+                     f'suru {sure:.0f} s\'dir tam oturmadi'
+                     + (f" (formasyonda degil: {', '.join(f'uav_{i}' for i in disari)})" if disari else '')
+                     + ': yine de eve donuluyor')
+            self.eve_asama = 'don'
+            self.eve_don_t = simdi
+            self.eve_son_home = simdi
+            self.next_report = self.elapsed()
+            self.send('home suru')
+
+    def eve_suru_adim(self):
+        """suru halinde eve donus: disaridakiler suruye katilir; hepsi formasyonda ve lider evinin ustunde
+        durunca 'land' (herkes bulundugu yerde dikey: formasyon sekli korunur)"""
+        simdi = time.monotonic()
+        alt = self.a.altitude
+        for k, j in self.eve_katil.items():
+            m = self.last.get(k)
+            if m is None or m.mode == SwarmState.MODE_FORMATION:
+                continue
+            if j['pad']:                                 # devral islensin (2 s), UGV dursun (en fazla 10 s)
+                if j['takeoff'] is None and simdi - self.eve_t0 > 2.0 and (self.ugv_speed < 0.1 or simdi - self.eve_t0 > 10.0):
+                    j['takeoff'] = simdi
+                    self.send(f'takeoff {k}')
+                    continue
+                hazir = j['takeoff'] is not None and m.armed and abs(m.p.z - alt) < 2.0
+            else:                                        # havada: once yerinde seyir irtifasina, sonra katil
+                if simdi - self.eve_t0 < 1.0:
+                    continue
+                if abs(m.p.z - alt) >= 2.0 and j['git'] is None:
+                    j['git'] = simdi
+                    self.send(f'git {k} {m.p.x:.2f} {m.p.y:.2f} {alt:.2f}')
+                hazir = m.armed and abs(m.p.z - alt) < 2.0
+            if hazir and simdi - j['katil'] > 3.0:
+                j['katil'] = simdi
+                self.send(f'katil {k}')
+        act = [self.last[i] for i in self.active if i in self.last]
+        lider = [m for m in act if m.leader_id == m.id]
+        if self.eve_asama == 'topla':
+            return self.eve_topla(act, lider, simdi)
+        if simdi - self.eve_son_home > 3.0:              # lider degisimi: tekrari yok sayilir
+            self.eve_son_home = simdi
+            self.send('home suru')
+        ok = (bool(act) and len(lider) == 1
+              and all(m.armed and m.mode == SwarmState.MODE_FORMATION for m in act)
+              and all(m.target_err < (1.0 if m.leader_id == m.id else 0.5) and norm(vec(m.v)) < DURGUN_HIZ for m in act))
+        if self.elapsed() >= self.next_report:
+            self.next_report += RAPOR_ARALIK
+            self.say('eve donus (suru): ' + ' | '.join(
+                f'uav_{m.id} {MOD_ADI.get(m.mode, m.mode)} {"lider evine" if m.leader_id == m.id else "slot"} '
+                f'{m.target_err:.1f} m' for m in act))
+        # yedek: lider evin ustunde durup 30 s gectiyse ve herkes formasyonda, slotuna 3 m'den yakinsa yine in
+        # (takipci slot hatasi 0.5 m'nin altina inmeyip suru evin ustunde sonsuza kadar bekliyordu)
+        lider_evde = (len(lider) == 1 and lider[0].target_err < 1.0 and norm(vec(lider[0].v)) < DURGUN_HIZ
+                      and all(m.armed and m.mode == SwarmState.MODE_FORMATION for m in act))
+        if not lider_evde:
+            self.eve_evde_t = None
+        elif getattr(self, 'eve_evde_t', None) is None:
+            self.eve_evde_t = simdi
+        yedek = (lider_evde and simdi - self.eve_evde_t > 30.0
+                 and all(m.target_err < 3.0 for m in act if m.leader_id != m.id))
+        if self.held(ok, EV_SURE) or yedek:
+            if yedek and not ok:
+                self.say('takipciler 30 s\'dir slotlarina oturmadi (' + ', '.join(
+                    f'uav_{m.id} {m.target_err:.1f} m' for m in act if m.leader_id != m.id) + '); yine de iniliyor')
+            self.say(f'suru liderin kalkis noktasinin ustunde, formasyonda ({self.elapsed():.0f} s). '
+                     'land: formasyon seklinde dikey iniyorlar')
+            self.send('land')
+            return self.enter('INIS')
+        if simdi - self.eve_don_t > T_EV_GOREV:
+            self.fail('suru halinde eve donus tamamlanmadi: ' + ', '.join(
+                f'uav_{m.id} ({MOD_ADI.get(m.mode, m.mode)}, {m.target_err:.1f} m)' for m in act))
 
     def phase_INIS(self):
         if all(not self.last[i].armed for i in self.active):

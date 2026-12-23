@@ -25,10 +25,10 @@
 #     serial: inisler sira sira (en dusuk batarya once); sirasi gelmeyenler 15 m'de UGV'yi izleyerek
 #       bekler, bir onceki inince siradaki (UGV yeniden hareket edince) iner.
 #   Her inen drone'un kendi drone_mission'i ve kendi MATLAB inis sunucusu (ayri pencere) var;
-#   butun drone'larin kamerasi alinir (/uav_<i>/image_raw), inenlerde AprilTag (/uav_<i>/detections).
+#   butun drone'larin kamerasi alinir (/uav_<i>/image_raw; inenler 30 Hz, digerleri 15 Hz), inenlerde AprilTag (/uav_<i>/detections).
 #
 # Durum makinesi (suru_gorev.py):
-#   HAZIRLIK (yalnizca drone'lar) -> KALKIS -> FORMASYON: drone'lar UGV'den ~100 m (DOGUS=uzak: ~530 m) uzakta,
+#   HAZIRLIK (yalnizca drone'lar) -> KALKIS -> FORMASYON: drone'lar UGV'den ~530 m (DOGUS=yakin: ~100 m) uzakta,
 #      her seyden bagimsiz kalkar, 40 m'de V formasyonu kurar
 #   -> BEKLEME: formasyon havada asili bekler; RViz'de 'Nav2 Goal' ile UGV'ye hedef verin
 #   -> UGV harekete gecince YAKLASMA (durum 1): suru UGV'den gelen GPS'e yonelir (en fazla
@@ -66,14 +66,15 @@ GOZLEM_ACIKLIGI="${GOZLEM_ACIKLIGI:-3.0}" # 15 m bekleme noktalari UGV'lerden di
 BATARYA="${BATARYA:-}"                    # bos: her drone'a rastgele %30-70 | "b1,b2,b3,b4,b5" (uav_1..uav_5)
 TOHUM="${TOHUM:-}"                        # rastgele bataryalarin tohumu (bos: zamandan; ekrana yazilir)
 GRAFIK="${GRAFIK:-1}"                     # 1: MATLAB inis grafikleri, butun drone'lar inince (pencere + asdf/data/landing_plot_*.png) | 0: yok
+AYRILMA="${AYRILMA:-2.0}"                 # inis: drone'lar arasi ayrilma esigi (yatay ve dikey) [m]; demo icin buyutulebilir
 OTOMATIK="${OTOMATIK:-0}"                 # 0: kalkis RViz 'Suru Gorev' panelinden ('Kalkis') | 1: hazir olunca kendiliginden
-# Dogus (DOGUS): yakin (varsayilan): UGV'den (0,0) ~100 m: guneybatidaki duz alan, (-88.9..-96.9, -52.5), 2'ser m
+# Dogus (DOGUS): uzak (varsayilan) ya da yakin. yakin: UGV'den (0,0) ~100 m: guneybatidaki duz alan, (-88.9..-96.9, -52.5), 2'ser m
 #   arayla; zemin 0.00 +- 0.04 m (baylands mesh'inden olculdu), 10 m icinde agac yok; UGV'ye 103-110 m.
 #   Not: ALCALMA_MESAFESI 100 m oldugundan inisler UGV hareket edince hemen baslar.
 # uzak: dunyanin izin verdigi en uzak duz yol: guneydogu yolunun ucu, UGV'ye 531-539 m (Gazebo arazisi x<=576 m'de
 #   bitiyor). Yol merkez hattinda 2'ser m arayla, 8 m icinde engel yok.
 # z = zemin + 0.3 m.
-DOGUS="${DOGUS:-yakin}"
+DOGUS="${DOGUS:-uzak}"
 if [ "$DOGUS" = uzak ]; then
     LIDER_KONUMU="511.00,-144.72,0.03"
     TAKIPCI_KONUMLARI=("513.00,-144.70,0.05" "515.00,-144.70,0.08" "516.99,-144.50,0.11" "518.99,-144.48,0.15")
@@ -173,6 +174,7 @@ kapat() {
     echo "[*] Simulasyon kapatiliyor..."
     pkill -TERM -f "landing.runServer" 2>/dev/null
     dur "$RVIZ_PID" "suru_rviz" 2
+    dur "$DEMO_PID" "demo_yonetici" 3                # yapay agaclari siler
     dur "$EGIM_PID" "egim_bekci" 2
     dur "$FORM_PID" "formation agent'lari" 5
     pkill -9 -f "lib/move_drone/formation_agent" 2>/dev/null
@@ -260,7 +262,7 @@ AGENT_PID=$!
 ( cd "$HOME/Downloads" && exec ./QGroundControl-x86_64.AppImage ) > /dev/null 2>&1 &
 QGC_PID=$!
 ( cd "$PX4_DIR" && PX4_SYS_AUTOSTART=4001 PX4_SIM_MODEL=x500_gimbal PX4_GZ_WORLD=$WORLD PX4_GZ_STANDALONE=1 \
-    PX4_UXRCE_DDS_NS=uav_1 PX4_GZ_MODEL_POSE="$LIDER_KONUMU,0,0,0" PX4_PARAM_EKF2_DECL_TYPE=0 \
+    PX4_UXRCE_DDS_NS=uav_1 PX4_GZ_MODEL_POSE="$LIDER_KONUMU,0,0,0" PX4_PARAM_EKF2_DECL_TYPE=0 PX4_PARAM_CBRK_SUPPLY_CHK=894281 PX4_PARAM_EKF2_GPS_CHECK=1567 \
     PX4_GZ_FOLLOW_OFFSET_X=-16 PX4_GZ_FOLLOW_OFFSET_Y=-16 PX4_GZ_FOLLOW_OFFSET_Z=14 \
     exec ./build/px4_sitl_default/bin/px4 -d ) > "$KAYIT/px4_uav_1.log" 2>&1 &
 PX4_PID=$!
@@ -306,7 +308,7 @@ for x in "${INISLER[@]}"; do
     read -r k bat ns tag f l gf gl <<< "$x"
     frame=landing_pad_link
     [ "$tag" != 0 ] && frame=landing_pad_link_$tag
-    SPECS="$SPECS{'ns', '/landing/uav_$k', 'tf', '/uav_$k/tf', 'tagFrame', '$frame', 'name', 'uav_$k', 'plot', $PLOT}, "
+    SPECS="$SPECS{'ns', '/landing/uav_$k', 'tf', '/uav_$k/tf', 'tagFrame', '$frame', 'name', 'uav_$k', 'ugvSpeedOdom', '/$ns/odometry/global', 'plot', $PLOT}, "
 done
 CMD="addpath(pwd); landing.runServer(Inf, 'servers', {${SPECS%, }})"
 gnome-terminal --title="MATLAB inis sunuculari (uav_${INENLER//,/, uav_})" -- bash -c \
@@ -346,6 +348,8 @@ for x in "${INISLER[@]}"; do
         -p drone_fix_topic:=/uav_$k/gps \
         -p "range_topics:=[/uav_$k/mesafe/asagi, /uav_$k/mesafe/ileri, /uav_$k/mesafe/yatay, /uav_$k/mesafe/yukari]" \
         -p "swarm_ids:=[$(seq -s, 1 $N)]" \
+        -p "priority_order:=[$INENLER]" \
+        -p separation_horizontal:=$AYRILMA -p separation_vertical:=$AYRILMA \
         > "$KAYIT/drone_mission_uav_$k.log" 2>&1 &
     MISSION_PIDS="$MISSION_PIDS $!"
 done
@@ -359,6 +363,10 @@ python3 -u "$WS/suru_rviz.py" --n $N --leader 1 --graph "$GRAF" --descend-distan
     --ugv a200_0000,a200_0001,a200_0002 --ugv-offsets="$UGV_ARKA:$UGV_YAN;$UGV_ARKA:-$UGV_YAN" \
     --ros-args -r /tf:=/a200_0000/tf > "$KAYIT/rviz.log" 2>&1 &
 RVIZ_PID=$!
+# demo senaryolari (RViz 'Demo Senaryolari' paneli): tek simulasyonda yeniden baslatmadan tetiklenir
+python3 -u "$WS/demo_yonetici.py" --inenler "$INENLER" --n $N --world $WORLD --altitude "$IRTIFA" \
+    > "$KAYIT/demo.log" 2>&1 &
+DEMO_PID=$!
 
 # ---- 6) gorev ----
 MANUEL="--manuel"

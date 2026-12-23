@@ -3,7 +3,7 @@ Suru kameralari: her drone'un (x500_gimbal) kamera goruntusu ROS'a, gimbal'i nad
 inecek drone'larda ayrica AprilTag (ic ice tag: buyuk + ortasinda kucuk, bkz. tag_secici.py).
 
 drone uav_<k> = Gazebo modeli x500_gimbal_<k-1> (suru_px4.sh: instance k-1, MAV_SYS_ID k):
-  /uav_<k>/image_raw, /uav_<k>/camera_info     kamera (Gazebo -> ROS)
+  /uav_<k>/image_raw, /uav_<k>/camera_info     kamera (Gazebo -> ROS): inecekler ('tag_drones') 30 Hz, digerleri 15 Hz
   /uav_<k>/mesafe/{asagi,ileri,yatay,yukari}   mesafe sensorleri (LaserScan): asagi, 45 derece ileri-asagi,
                                                360 derece yatay halka, yukari; formation_agent ve
                                                drone_mission engel icin (move_drone/engel.hpp)
@@ -26,7 +26,7 @@ import os
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -34,6 +34,7 @@ TAG_FRAMES = {0: 'landing_pad_link', 1: 'landing_pad_link_1', 2: 'landing_pad_li
 MESAFE = ('asagi', 'ileri', 'yatay', 'yukari')        # mesafe sensorleri (model.sdf mesafe_link)
 KUCUK_FARK = 100                                       # kucuk tag ID = buyuk + 100
 BUYUK_KARE, KUCUK_KARE = 0.594, 0.1188                 # algilama karesi kenari [m]
+KAMERA_HZ_DIGER = 15.0                                 # inmeyen drone'larin kamerasi [Hz] (inenler: model.sdf, 30)
 
 
 def flatten(d, prefix=''):
@@ -90,6 +91,15 @@ def setup(context):
                               'gimbal_status_topic': f'/uav_{k}/fmu/out/gimbal_device_attitude_status',
                               'roll_cmd_topic': gimbal[0], 'pitch_cmd_topic': gimbal[1],
                               'yaw_cmd_topic': gimbal[2]}]))
+        if k not in tag_drones:
+            # kamera model.sdf'te 30 Hz (inecekler tag'i siki gorsun); inmeyenlerinki render yukunu azaltmak
+            # icin 15 Hz'e: gz-sensors '<kamera>/image/set_rate'. Model dogana kadar beklenir, birkac kez denenir.
+            servis = f'{cam}/image/set_rate'
+            nodes.append(ExecuteProcess(output='log', name=f'kamera_hizi_uav_{k}', cmd=['bash', '-c', (
+                f'for i in $(seq 1 90); do gz topic -l 2>/dev/null | grep -qx "{cam}/image" && break; sleep 2; done; '
+                f'for i in 1 2 3; do gz service -s {servis} --reqtype gz.msgs.Double --reptype gz.msgs.Empty '
+                f'--timeout 2000 --req "data: {KAMERA_HZ_DIGER}"; sleep 2; done; '
+                f'echo "uav_{k} kamerasi {KAMERA_HZ_DIGER} Hz"')]))
         if k in tag_drones:
             nodes.append(Node(
                 package='apriltag_ros', executable='apriltag_node', name='apriltag', namespace=f'uav_{k}',

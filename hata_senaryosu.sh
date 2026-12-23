@@ -8,11 +8,14 @@
 #   2. PAD DISI: ilk "INIS TAMAM"dan 5 s sonra o drone Gazebo'da UGV'sinin 3.5 m yanina, yere tasinir ->
 #              UGV giderken drone_mission bunu (ham GPS) fark edip inisi geri almali, drone kalkip tag'i
 #              bulup yeniden inmeli
-#   ./hata_senaryosu.sh                 # gorev.sh'ten sonra
+#   ./hata_senaryosu.sh                 # gorev.sh'ten sonra: ikisi sirayla
+#   ./hata_senaryosu.sh egim            # yalnizca egim beklemesi
+#   ./hata_senaryosu.sh pad             # yalnizca pad disina inis kurtarmasi
 # =====================================================================
 WS="$HOME/ros2_swarm_drones_ws"
 WORLD=baylands
 EGIM_SURE="${EGIM_SURE:-30}"
+SECIM="${1:-hepsi}"                     # egim | pad | hepsi
 source /opt/ros/jazzy/setup.bash
 source "$WS/install/setup.bash"
 
@@ -36,6 +39,7 @@ G="$KAYIT/gorev.log"
 log "gorev logu: $G"
 
 # 1) EGIM
+if [ "$SECIM" != pad ]; then
 until grep -q "drone_mission'a devrediliyor" "$G"; do sleep 1; done
 log "ilk devir: egim esigi 0.5 dereceye indiriliyor (UGV'ler 'egimli' gorunecek)"
 ayarla geri_esik 0.3
@@ -44,6 +48,8 @@ sleep "$EGIM_SURE"
 log "$EGIM_SURE s doldu: egim esigi 10 dereceye geri aliniyor"
 ayarla geri_esik 7.0
 ayarla esik 10.0
+fi
+[ "$SECIM" = egim ] && exit 0
 
 # 2) PAD DISI
 until grep -q "INIS TAMAM:" "$G"; do sleep 1; done

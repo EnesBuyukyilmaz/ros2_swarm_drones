@@ -8,6 +8,7 @@
 #
 #   ./engel_testi.sh            # Gazebo GUI'siz (bellek ~2 GB)
 #   GUI=1 ./engel_testi.sh      # Gazebo penceresiyle izlemek icin
+#   ASAMA=gecis ./engel_testi.sh    # yalnizca 1 (onde agac: kacis) | ASAMA=alcalma: yalnizca 2 (altta agac)
 # Kayit: suru_kayit/engel_testi_<tarih>/ (iz.csv, agac_mesafesi.csv, drone_mission.log, px4.log ...)
 # gorev.sh / suru_test.sh ile ayni anda calismaz (ayni PX4 / Gazebo).
 # =====================================================================
@@ -111,7 +112,10 @@ ros2 run move_drone drone_mission --ros-args -r __node:=drone_mission_engel_test
 PIDS="$PIDS $!"
 
 echo "[5/5] Senaryo (engel_testi.py): GECIS sonra ALCALMA. Kayit: $KAYIT"
-python3 -u "$WS/engel_testi.py" --kayit "$KAYIT" --agac-noktalari "$AGAC_NOKTALARI" 2>&1 | tee "$KAYIT/senaryo.log"
+ASAMA_ARG=""
+[ "${ASAMA:-}" = gecis ] && ASAMA_ARG="--alcalma-sure 0"     # GECIS bitince biter
+[ "${ASAMA:-}" = alcalma ] && ASAMA_ARG="--sure 0"            # UGV bastan agacin altinda
+python3 -u "$WS/engel_testi.py" --kayit "$KAYIT" --agac-noktalari "$AGAC_NOKTALARI" $ASAMA_ARG 2>&1 | tee "$KAYIT/senaryo.log"
 echo "------------------------------------------------------"
 echo "drone_mission engel olaylari:"
 grep -E "ENGEL|engel" "$KAYIT/drone_mission.log" | sed 's/^\[[^]]*\] \[[^]]*\] //' | head -30

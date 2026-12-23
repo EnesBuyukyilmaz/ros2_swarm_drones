@@ -1,11 +1,14 @@
 // RViz2 paneli 'UGV Formasyon': UGV surusunun formasyonunu calisirken duzenler.
 //
 // Tablo: her takipcinin lidere gore yeri (liderin govde frame'i: x ileri, y sol) ve su anki yeri.
-// Hazir sekiller tabloyu doldurur; 'Uygula' formasyonu /ugv_suru/formasyon'a (swarm_interfaces/
-// UgvFormation, kalici) yayinlar, ugv_formation_agent'lar yeni slotlarina gecer.
+// Hazir sekiller tabloyu doldurur; 'Formasyonu degistir' formasyonu /ugv_suru/formasyon'a
+// (swarm_interfaces/UgvFormation, kalici) yayinlar, ugv_formation_agent'lar yeni slotlarina gecer.
+// 'Formasyonu degistir' ve 'Tablodaki degisiklikleri geri al' yalnizca tablo (ya da en kisa yer
+// degistirme secenegi) mevcut formasyondan farkliyken aktiftir. Mevcut formasyon: son
+// /ugv_suru/formasyon mesaji; o yoksa araclarin bildirdigi yerler (<ns>/formasyon_slotu).
 //   - Carpisma kontrolu: araclar (lider dahil) carpisma onleyicinin modeliyle (iki daire, 1.37 m)
 //     birbirine fazla yakin olacaksa uygulanmaz, sinira yakinsa uyarilir.
-//   - Otomatik ata (auto_assign): tablodaki yerler bir kume olarak gider; hangi aracin nereye
+//   - En kisa yer degistirme (auto_assign): tablodaki yerler bir kume olarak gider; hangi aracin nereye
 //     gidecegini ajanlar kendileri secer (toplam yer degistirme en az: birbirinin onunden gecmezler).
 //     Kapaliysa her satirdaki arac o satirin yerine gider. Her aracin gercekten aldigi yer
 //     <ns>/formasyon_slotu'ndan 'Aldigi yer' sutununda gorunur.
@@ -27,6 +30,7 @@
 
 #include "geometry_msgs/msg/point_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
+#include "sensor_msgs/msg/imu.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rviz_common/panel.hpp"
 #include "swarm_interfaces/msg/ugv_formation.hpp"
@@ -57,7 +61,7 @@ private Q_SLOTS:
 private:
   struct Poz
   {
-    double x{0.0}, y{0.0}, th{0.0};
+    double x{0.0}, y{0.0}, th{0.0}, v{0.0};            // v: odometri (EKF) hizi [m/s]
     rclcpp::Time t{0, 0, RCL_STEADY_TIME};
     bool var{false};
   };
@@ -68,6 +72,10 @@ private:
   void tabloyaYaz(const std::vector<Slot> & slotlar);
   bool simdikiYerler(std::vector<Slot> & out) const;      // lider govde frame'inde; yoksa false
   void kontrolEt();
+  void tabanAyarla(const std::vector<Slot> & slotlar, bool ata);   // mevcut formasyon (karsilastirma)
+  bool degisiklikVar() const;                              // tablo mevcut formasyondan farkli mi
+  void dugmeleriGuncelle();
+  void tabloyuTabanaGetir();                               // tablo ve secenek = mevcut formasyon
 
   // arayuz
   QComboBox * sekil_{nullptr};
@@ -94,9 +102,26 @@ private:
 
   mutable std::mutex mtx_;                                 // ROS geri cagrilari <-> arayuz
   std::map<std::string, Poz> poz_;
+  // IMU (<ns>/sensors/imu_0/data): roll, pitch, yaw, toplam egim [derece], ivme (yercekimi cikarilmis, yumusatilmis)
+  struct Imu
+  {
+    double roll{0.0}, pitch{0.0}, yaw{0.0}, egim{0.0}, a_ileri{0.0}, a_yatay{0.0};
+    rclcpp::Time t{0, 0, RCL_STEADY_TIME};
+    bool var{false};
+  };
+  std::map<std::string, Imu> imu_;
+  std::vector<rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr> imu_subs_;
+  QTableWidget * arac_{nullptr};                           // her UGV: roll, pitch, yaw, egim, hiz, ivme
   std::map<std::string, Slot> secilen_;                    // ajanlarin aldigi yerler
   swarm_interfaces::msg::UgvFormation aktif_msg_;
-  bool aktif_var_{false}, aktif_yeni_{false}, kullanici_duzenledi_{false};
+  bool aktif_var_{false}, aktif_yeni_{false};
+
+  // mevcut formasyon (tablo bununla karsilastirilir) ve arayuz durumu
+  std::vector<Slot> taban_;
+  bool taban_ata_{true};
+  bool taban_araclardan_{false};                           // mesaj yokken araclarin yerlerinden alindi
+  bool sikisik_{false};                                    // carpisma kontrolu: uygulanamaz
+  QString bilgi_;                                          // son islemin sonucu (durum satiri)
 };
 
 }  // namespace ugv_formasyon_panel

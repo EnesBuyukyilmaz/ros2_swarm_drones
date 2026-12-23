@@ -9,4 +9,14 @@
     <description>Suru gorevini elle yonetir: Kalkis, Dur, Devam, Inisi baslat, Eve don
       (/suru_gorev/komut); faz, bekleme nedenleri ve inisler (/suru_gorev/durum).</description>
   </class>
+  <class name="ugv_formasyon_panel/SuruFormasyon" type="ugv_formasyon_panel::SuruFormasyonPanel"
+         base_class_type="rviz_common::Panel">
+    <description>Drone surusunun formasyonunu gosterir: her drone'un formasyonda lidere gore olmasi
+      gereken yeri (x ileri, y sol), lidere uzakligi ve su anki yeri (/swarm/uav_i/state).</description>
+  </class>
+  <class name="ugv_formasyon_panel/DemoPanel" type="ugv_formasyon_panel::DemoPanel"
+         base_class_type="rviz_common::Panel">
+    <description>Demo senaryolari (demo_yonetici.py): carpisma onleme, inis ayrilmasi, yapay agac, egim,
+      pad disi, tag kaybi; tek simulasyonda yeniden baslatmadan (/demo/komut, /demo/durum).</description>
+  </class>
 </library>

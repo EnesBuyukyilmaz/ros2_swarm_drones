@@ -12,6 +12,7 @@ Yayinlar (UGV basina):
                                      inis baslamaz / iptal edilir, drone hover_height'ta (15 m) UGV'yi
                                      izleyerek bekler
   <ns>/egim        std_msgs/Float64  [derece], 2 Hz
+  <ns>/imu_aci     geometry_msgs/Vector3  x roll, y pitch, z yaw [derece], 2 Hz (panel)
 IMU verisi gelmeyen UGV uygun sayilir (eski davranis); durum degisince loglanir. Esikler calisirken
 degistirilebilir (duz arazide denemek icin): ros2 param set /egim_bekci esik 1.0
 
@@ -25,6 +26,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Imu
+from geometry_msgs.msg import Vector3
 from std_msgs.msg import Bool, Float64
 
 
@@ -43,7 +45,8 @@ class EgimBekci(Node):
             ns = ns.strip('/')
             self.u[ns] = {'ornek': collections.deque(), 'uygun': True, 'duz_bas': None, 'egim': None,
                           'pub': self.create_publisher(Bool, f'/{ns}/inis_uygun', latched),
-                          'egim_pub': self.create_publisher(Float64, f'/{ns}/egim', 10)}
+                          'egim_pub': self.create_publisher(Float64, f'/{ns}/egim', 10),
+                          'aci_pub': self.create_publisher(Vector3, f'/{ns}/imu_aci', 10), 'rp': None}
             self.create_subscription(Imu, f'/{ns}/sensors/imu_0/data',
                                      lambda m, ns=ns: self.on_imu(ns, m), qos_profile_sensor_data)
             self.u[ns]['pub'].publish(Bool(data=True))
@@ -57,6 +60,10 @@ class EgimBekci(Node):
             return
         # govde z ekseninin dunya z'si ile acisi: cos = 1 - 2(x^2 + y^2)
         c = max(-1.0, min(1.0, 1.0 - 2.0 * (q.x * q.x + q.y * q.y)))
+        roll = math.degrees(math.atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y)))
+        pitch = math.degrees(math.asin(max(-1.0, min(1.0, 2.0 * (q.w * q.y - q.z * q.x)))))
+        yaw = math.degrees(math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
+        self.u[ns]['rp'] = (roll, pitch, yaw)
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9     # IMU damgasi (sim zamani)
         u = self.u[ns]
         u['ornek'].append((t, math.degrees(math.acos(c))))
@@ -89,6 +96,8 @@ class EgimBekci(Node):
             u['pub'].publish(Bool(data=u['uygun']))
             if u['egim'] is not None:
                 u['egim_pub'].publish(Float64(data=u['egim']))
+            if u['rp'] is not None:
+                u['aci_pub'].publish(Vector3(x=u['rp'][0], y=u['rp'][1], z=u['rp'][2]))
 
 
 def main():

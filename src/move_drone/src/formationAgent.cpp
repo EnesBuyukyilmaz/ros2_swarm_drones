@@ -37,6 +37,11 @@
 //   hold         herkes bulundugu yerde havada sabit
 //   home         herkes kalkis noktasinin ustune doner; irtifalar numaraya gore home_climb
 //                kadar kademeli (cakismasin diye), sonra 'land' ile oraya dikey iner
+//   home suru    formasyondakiler SURU HALINDE doner: lider kendi kalkis noktasinin ustune (seyir
+//                irtifasinda, approach_speed ile) gider, takipciler formasyonda izler; 'land' ile
+//                formasyon sekli bozulmadan dikey inilir. Formasyonda olmayanlar yok sayar.
+//   suru_bekle   formasyondakiler UGV takibini / rotayi / eve donusu birakir; lider bulundugu yerde seyir
+//                irtifasinda durur, takipciler formasyonda (eve donusten once herkes suruye katilsin diye)
 //   land         PX4 Land
 //
 //   ros2 topic pub --once /swarm/command std_msgs/msg/String "{data: takeoff}"
@@ -247,12 +252,13 @@ public:
     const auto ugv_odom_topic = declare_parameter<std::string>("ugv_odom_topic", "/a200_0000/odometry/global");
     observe_height_ = declare_parameter<double>("observe_height", 15.0);
     // Mesafe sensorleri (/uav_<k>/mesafe/{asagi,ileri,yatay,yukari}; kurallar include/move_drone/engel.hpp):
-    // inise ayrilip alcalirken (SOLO) asagida zeminden 3 m'den yuksek bir sey (agac tepesi) gorulurse
-    // alcalma durur, hedefe yatayda devam edilir (obstacle_climb_distance'tan yakinsa 0.5 m/s yukselir);
+    // inise ayrilip alcalirken (SOLO) asagida zeminden 3 m'den yuksek bir sey (agac tepesi) gorulse de
+    // ona dikeyde 3 m kalana kadar alcalinir, orada durur, hedefe yatayda devam edilir (2 m'den yakinsa
+    // 0.5 m/s yukselir);
     // yatay halkada hiza gore buyuyen esikten (obstacle_distance + v*1 s + v^2/6) yakin engel varsa engele
     // dogru ilerleme kesilir ve 1 m/s yukselinir. Engel gecince alcalma surer.
     range_topics_ = declare_parameter<std::vector<std::string>>("range_topics", std::vector<std::string>{});
-    obstacle_dist_ = declare_parameter<double>("obstacle_distance", 2.0);
+    obstacle_dist_ = declare_parameter<double>("obstacle_distance", 3.0);
     engel_ayar_.taban = obstacle_dist_;
     obstacle_climb_ = declare_parameter<double>("obstacle_climb_distance", 1.2);
     observe_z_ = observe_height_;
@@ -284,6 +290,8 @@ public:
     state_pub_ = create_publisher<SwarmState>(
       "/swarm/uav_" + std::to_string(id_) + "/state", rclcpp::SensorDataQoS());
     event_pub_ = create_publisher<std_msgs::msg::String>("/swarm/event", 10);
+    // inise alcalirken engel raporu (insan icin; bkz. engel.hpp raporJson): RViz ve panel
+    engel_pub_ = create_publisher<std_msgs::msg::String>("/uav_" + std::to_string(id_) + "/engel", 10);
 
     rclcpp::QoS px4_qos(rclcpp::KeepLast(5));
     px4_qos.best_effort().durability_volatile();
@@ -296,12 +304,7 @@ public:
     vehicle_status_sub_ = create_subscription<VehicleStatus>(
       px4_ns + "/fmu/out/vehicle_status_v2", px4_qos,
       [this](const VehicleStatus::SharedPtr m) {preflight_ok_ = m->pre_flight_checks_pass;});
-    clock_sub_ = create_subscription<rosgraph_msgs::msg::Clock>(
-      "/clock", rclcpp::ClockQoS(),
-      [this](const rosgraph_msgs::msg::Clock::SharedPtr m) {
-        sim_now_ = m->clock.sec + m->clock.nanosec * 1e-9;
-        has_clock_ = true;
-      });
+    aboneSaat();
     command_sub_ = create_subscription<std_msgs::msg::String>(
       "/swarm/command", 10, std::bind(&FormationAgent::onCommand, this, std::placeholders::_1));
 
@@ -314,6 +317,7 @@ public:
           mode_ = Mode::RELEASED;
           route_active_ = false;
           ugv_active_ = false;
+          ev_active_ = false;
           RCLCPP_WARN(get_logger(), "DEVIR: PX4'a setpoint gondermeyi biraktim; inisi drone_mission yapacak.");
         } else if (k != id_ && mode_ != Mode::RELEASED && mode_ != Mode::SOLO) {
           onMemberLeft(k);
@@ -390,8 +394,17 @@ private:
     }
     if (!has_clock_) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000, "/clock bekleniyor (sistem.launch.py calisiyor mu?)");
+      // cok surec ayni anda acilinca ROS kesfi /clock yayincisini kacirabiliyor: 5 s'de bir yeniden abone ol
+      if (std::chrono::steady_clock::now() - saat_abone_t_ > std::chrono::seconds(5)) {
+        RCLCPP_WARN(get_logger(), "/clock gelmiyor: aboneligi yeniden kuruyorum (ROS kesfi kacirmis olabilir).");
+        aboneSaat();
+      }
       return;
     }
+    if (rejoin_pending_) {
+      tryRejoin();
+    }
+    syncOrderWithLeader();
     readOwnState();
     updateEngage();
 
@@ -445,7 +458,9 @@ private:
   void leaderStep(Vec3 & vcmd, Vec3 & acc, SwarmState & out)
   {
     Ref ref;
-    if (ugv_active_) {
+    if (ev_active_) {
+      ref = evRef();
+    } else if (ugv_active_) {
       ref = ugvRef();
     } else if (route_active_) {
       const double t = sim_now_ - route_t0_;
@@ -462,6 +477,9 @@ private:
     acc = ref.rdd;
     psi_ = ref.psi;  dpsi_ = ref.dpsi;  ddpsi_ = ref.ddpsi;
     target_err_ = norm(sub(ref.r, p_));
+    if (ev_active_) {                                  // suru eve donuyor: hata = kalkis noktasinin ustune
+      target_err_ = norm(sub(Vec3{home_[0], home_[1], altitude_}, p_));
+    }
     out.alpha = toMsg(ref.rdd);
     out.psi = psi_;  out.dpsi = dpsi_;  out.ddpsi = ddpsi_;
   }
@@ -573,9 +591,14 @@ private:
     const bool engel_var = ed.var() || ed.asagi;
     if (engel_var != obstacle_) {
       obstacle_ = engel_var;
-      char ev[64];
-      std::snprintf(ev, sizeof(ev), engel_var ? "engel %.2f" : "engel_yok",
-        ed.yatay ? ed.mesafe : ed.alt_mesafe);
+      // "engel <mesafe> <yatay|asagi> <alttaki nesnenin zeminden yuksekligi>" (suru_gorev -> panel)
+      char ev[96];
+      if (engel_var) {
+        std::snprintf(ev, sizeof(ev), "engel %.2f %s %.1f", ed.yatay ? ed.mesafe : ed.alt_mesafe,
+          ed.yatay ? "yatay" : "asagi", ed.alt_yukseklik);
+      } else {
+        std::snprintf(ev, sizeof(ev), "engel_yok");
+      }
       publishEvent(ev);
       if (engel_var) {
         RCLCPP_WARN(get_logger(), "ENGEL: %s (zeminden %.1f m): alcalma durdu%s.", ed.aciklama().c_str(),
@@ -583,6 +606,10 @@ private:
       } else {
         RCLCPP_INFO(get_logger(), "Engel gecildi: alcalmaya devam.");
       }
+    }
+    if (mode_ == Mode::SOLO && sim_now_ - engel_rapor_t_ >= 0.5) {
+      engel_rapor_t_ = sim_now_;
+      publishEngelRaporu(ed, engel_var);
     }
     if (engel_var) {
       layer_hold = false;                              // durmadan yatayda gec
@@ -636,6 +663,44 @@ private:
     return Ref{carrot_, cdot_, a, wrapPi(psi_ + step), dt > 1e-6 ? step / dt : 0.0, 0.0};
   }
 
+  // ---- lider: suru halinde eve donus ('home suru') ----------------------------------------
+  // Hedef: liderin kalkis noktasinin ustu, seyir irtifasinda. ugvRef gibi tavsan noktasi:
+  // en fazla approach_speed, ivme approach_accel ile sinirli; formasyonun yonu hareket yonu.
+  Ref evRef()
+  {
+    const double dt = std::clamp(sim_now_ - ev_last_t_, 0.0, 0.1);
+    ev_last_t_ = sim_now_;
+    const Vec3 target{home_[0], home_[1], altitude_};
+    const double gap = std::hypot(target[0] - carrot_[0], target[1] - carrot_[1]);
+    Vec3 want{0.0, 0.0, 0.0};
+    if (gap > 1e-6) {
+      const double vapp = std::min({approach_speed_, std::sqrt(1.6 * approach_accel_ * gap), gap});
+      want[0] = vapp * (target[0] - carrot_[0]) / gap;
+      want[1] = vapp * (target[1] - carrot_[1]) / gap;
+    }
+    want[2] = std::clamp(0.5 * (target[2] - carrot_[2]), -descent_rate_, descent_rate_);
+    Vec3 dv = sub(want, cdot_);
+    const double dvn = norm(dv), lim = approach_accel_ * dt;
+    if (dvn > lim && dvn > 1e-9) {dv = mul(dv, lim / dvn);}
+    const Vec3 a = dt > 1e-6 ? mul(dv, 1.0 / dt) : Vec3{0.0, 0.0, 0.0};
+    cdot_ = add(cdot_, dv);
+    carrot_ = add(carrot_, mul(cdot_, dt));
+    const double sp = std::hypot(cdot_[0], cdot_[1]);
+    const double want_psi = sp > 0.5 ? std::atan2(cdot_[1], cdot_[0]) : psi_;
+    const double step = std::clamp(wrapPi(want_psi - psi_), -turn_rate_ * dt, turn_rate_ * dt);
+    return Ref{carrot_, cdot_, a, wrapPi(psi_ + step), dt > 1e-6 ? step / dt : 0.0, 0.0};
+  }
+
+  void startEv()
+  {
+    carrot_ = p_;
+    cdot_ = {v_[0], v_[1], 0.0};
+    ev_last_t_ = sim_now_;
+    route_active_ = false;
+    ugv_active_ = false;
+    ev_active_ = true;
+  }
+
   // ---- lider secimi ve formasyonun yeniden kurulmasi ----------------------------------
   // Sekil slotlari, atama sirasiyla: [0] lider slotu (orijin), sonra diger slotlar indeks sirasiyla.
   std::vector<Vec3> orderedSlots(int n) const
@@ -656,6 +721,81 @@ private:
   //  - yeni lider: eski liderin yerine (orijine) en yakin slottaki drone, esitlikte kucuk numara
   //  - kalanlar yeni sekildeki slotlara, ideal eski slot konumlarina gore toplam yer degistirme
   //    (karesi) en az olacak sekilde atanir (en fazla 7 takipci icin tum permutasyonlar)
+  // 'katil': formasyondaki taze bir komsunun sirasini al, kendini (yoksa) sona ekle, formasyona gir.
+  // Komsular ayni 'katil' ile beni sona ekler: siralar tutarli.
+  // Katilan drone sirayi formasyondaki bir komsudan ogrenir. Once sirasinda KENDISININ de oldugu bir komsu
+  // beklenir: formasyondakiler 'katil k'yi ayni sirayla isleyip k'yi sona ekler, ayni sirayi paylasirlar.
+  // Ayni anda birden cok drone katilirken komsunun henuz guncellenmemis sirasini alip kendini sona eklemek
+  // (eski davranis) iki drone'a ayni slotu verdi: birbirini CBF ile itip formasyonu bozuyorlardi (eve
+  // donuste slot hatasi 0.5-2.6 m, inis hic baslamadi). 3 s'de kendini iceren sira gelmezse eski davranis.
+  void tryRejoin()
+  {
+    const bool bekleme_bitti = sim_now_ - rejoin_t_ > 3.0;
+    for (const auto & [j, m] : inbox_) {
+      if (j == id_ || m.mode != SwarmState::MODE_FORMATION || m.order.empty()) {continue;}
+      const double yas = sim_now_ - (m.header.stamp.sec + m.header.stamp.nanosec * 1e-9);
+      if (yas > 1.0) {continue;}
+      const bool icinde = std::find(m.order.begin(), m.order.end(), id_) != m.order.end();
+      if (!icinde && !bekleme_bitti) {continue;}
+      order_.assign(m.order.begin(), m.order.end());
+      if (std::find(order_.begin(), order_.end(), id_) == order_.end()) {order_.push_back(id_);}
+      leader_id_ = order_[0];
+      is_leader_ = (id_ == leader_id_);
+      n_drones_ = static_cast<int>(order_.size());
+      rebuildParents();
+      updateOffset();
+      rejoin_pending_ = false;
+      route_active_ = false;
+      ugv_active_ = false;
+      ev_active_ = false;
+      holding_ = false;
+      mode_ = Mode::FORMATION;
+      std::ostringstream os;
+      for (int o : order_) {os << o << " ";}
+      RCLCPP_WARN(get_logger(), "SURUYE KATILDIM: sira %s| lider uav_%d, ofsetim (%.1f, %.1f)", os.str().c_str(),
+        leader_id_, offset_[0], offset_[1]);
+      return;
+    }
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 3000, "katil: formasyonda bir komsu bekleniyor...");
+  }
+
+  // Takipci sirasini liderinkiyle esitler: lider sirayi her durum mesajinda yayinlar. Sira 1 s'den uzun
+  // farkliysa (kacirilan / farkli sirayla islenen 'katil', eski surumdeki ayni-slot hatasi) liderinki alinir.
+  // 1 s bekleme: 'inis k' gibi herkesin ayni anda isledigi degisikliklerde mesaj gecikmesiyle gidip gelmesin.
+  void syncOrderWithLeader()
+  {
+    if (mode_ != Mode::FORMATION || is_leader_ || rejoin_pending_) {
+      sira_fark_t_ = -1.0;
+      return;
+    }
+    const auto it = inbox_.find(leader_id_);
+    if (it == inbox_.end() || age(it->second) > max_age_ || it->second.mode != SwarmState::MODE_FORMATION) {
+      sira_fark_t_ = -1.0;
+      return;
+    }
+    const auto & lo = it->second.order;
+    const bool ayni = lo.size() == order_.size() && std::equal(lo.begin(), lo.end(), order_.begin(),
+      [](uint8_t a, int b) {return static_cast<int>(a) == b;});
+    if (lo.empty() || ayni || lo[0] != leader_id_ || std::find(lo.begin(), lo.end(), id_) == lo.end()) {
+      sira_fark_t_ = -1.0;
+      return;
+    }
+    if (sira_fark_t_ < 0.0) {
+      sira_fark_t_ = sim_now_;
+      return;
+    }
+    if (sim_now_ - sira_fark_t_ < 1.0) {return;}
+    sira_fark_t_ = -1.0;
+    order_.assign(lo.begin(), lo.end());
+    n_drones_ = static_cast<int>(order_.size());
+    rebuildParents();
+    updateOffset();
+    std::ostringstream os;
+    for (int o : order_) {os << o << " ";}
+    RCLCPP_WARN(get_logger(), "SIRA liderle esitlendi: %s| ofsetim (%.1f, %.1f)", os.str().c_str(), offset_[0],
+      offset_[1]);
+  }
+
   void onMemberLeft(int k)
   {
     auto it = std::find(order_.begin(), order_.end(), k);
@@ -735,7 +875,11 @@ private:
     publishEvent(ev);
     if (mode_ != Mode::FORMATION) {return;}
     route_active_ = false;
-    if (ugv_mode_ && has_ugv_) {
+    if (suru_ev_ && home_set_) {
+      startEv();
+      RCLCPP_WARN(get_logger(), "YENI LIDER benim: suruyu kalkis noktamin ustune (%.1f, %.1f) goturuyorum.",
+        home_[0], home_[1]);
+    } else if (ugv_mode_ && has_ugv_) {
       carrot_ = p_;
       cdot_ = {v_[0], v_[1], 0.0};
       ugv_last_t_ = sim_now_;
@@ -746,6 +890,7 @@ private:
     } else {
       hold_point_ = {p_[0], p_[1], altitude_};
       ugv_active_ = false;
+      ev_active_ = false;
       RCLCPP_WARN(get_logger(), "YENI LIDER benim: formasyonla bulundugum yerde bekliyorum.");
     }
   }
@@ -886,6 +1031,7 @@ private:
       const bool havada = control_mode_.flag_armed;    // drone_mission konunca motorlari kapatir
       route_active_ = false;
       ugv_active_ = false;
+      ev_active_ = false;
       descended_ = false;
       git_tirmanis_ = false;
       takeoff_pending_ = false;
@@ -921,6 +1067,7 @@ private:
       }
       route_active_ = false;
       ugv_active_ = false;
+      ev_active_ = false;
       mode_ = Mode::HOVER;
       git_bas_ = p_;
       git_tirmanis_ = true;
@@ -931,6 +1078,30 @@ private:
     }
     if (mode_ == Mode::SOLO && (cmd == "formation" || cmd == "ugv" || cmd == "go" || cmd == "shape")) {
       return;                                          // suruden ayrildim
+    }
+    if (cmd == "katil") {                              // katil <id>: drone suruye (formasyona) geri katilir
+      const int k = std::atoi(arg.c_str());
+      if (k == id_) {
+        if (mode_ == Mode::IDLE || mode_ == Mode::LAND) {
+          RCLCPP_WARN(get_logger(), "katil: once takeoff.");
+          return;
+        }
+        rejoin_pending_ = true;                        // sirayi formasyondaki bir komsudan ogrenir (loop)
+        rejoin_t_ = sim_now_;
+        RCLCPP_INFO(get_logger(), "katil: suruye katiliyorum; sira komsulardan bekleniyor.");
+      } else if ((mode_ == Mode::FORMATION || mode_ == Mode::HOVER) && !rejoin_pending_ &&
+        std::find(order_.begin(), order_.end(), k) == order_.end())
+      {
+        order_.push_back(k);
+        n_drones_ = static_cast<int>(order_.size());
+        rebuildParents();
+        updateOffset();
+        RCLCPP_WARN(get_logger(), "uav_%d suruye katildi (sira sonuna); ofsetim (%.1f, %.1f)", k, offset_[0], offset_[1]);
+      }
+      return;
+    }
+    if (cmd == "takeoff" && !arg.empty() && std::atoi(arg.c_str()) != id_) {
+      return;                                          // takeoff <id>: yalnizca o drone
     }
     if (cmd == "takeoff") {
       // Kalkis noktasi ve yon PX4 offboard + arm'i onayladigi an kilitlenir (updateEngage):
@@ -953,6 +1124,8 @@ private:
       mode_ = Mode::FORMATION;
       RCLCPP_INFO(get_logger(), "formasyon (%s)", shape_.c_str());
     } else if (cmd == "ugv") {
+      ev_active_ = false;
+      suru_ev_ = false;
       ugv_mode_ = true;                                // lider degisirse yeni lider UGV takibini surdurur
       const bool escort = (arg == "eskort");
       if (!is_leader_) {return;}
@@ -977,6 +1150,7 @@ private:
     } else if (cmd == "go") {
       if (!is_leader_) {return;}
       ugv_active_ = false;
+      ev_active_ = false;
       if (mode_ != Mode::FORMATION) {
         RCLCPP_WARN(get_logger(), "go: once formation.");
         return;
@@ -1009,8 +1183,28 @@ private:
       git_tirmanis_ = false;
       route_active_ = false;
       ugv_active_ = false;
+      ev_active_ = false;
+      suru_ev_ = false;
       if (mode_ != Mode::IDLE && mode_ != Mode::LAND) {mode_ = Mode::HOVER;}
       RCLCPP_INFO(get_logger(), "hold: (%.1f, %.1f, %.1f)'de sabit.", p_[0], p_[1], p_[2]);
+    } else if (cmd == "suru_bekle") {
+      if (mode_ != Mode::FORMATION) {return;}
+      ugv_mode_ = false;                               // lider degisirse yeni lider de yerinde bekler
+      suru_ev_ = false;
+      if (!is_leader_) {return;}
+      route_active_ = false;
+      ugv_active_ = false;
+      ev_active_ = false;
+      hold_point_ = {p_[0], p_[1], altitude_};
+      RCLCPP_INFO(get_logger(), "suru_bekle: suru (%.1f, %.1f, %.0f m)'de bekliyor.", p_[0], p_[1], altitude_);
+    } else if (cmd == "home" && arg == "suru") {
+      if (mode_ != Mode::FORMATION || !home_set_) {return;}   // formasyonda degilim: suruyle donmem
+      suru_ev_ = true;                                 // lider degisirse yeni lider eve goturur
+      ugv_mode_ = false;
+      if (!is_leader_ || ev_active_) {return;}         // takipci formasyonda izler; tekrar komut yok sayilir
+      startEv();
+      RCLCPP_INFO(get_logger(), "home suru: suruyu kalkis noktamin ustune (%.1f, %.1f, %.0f m) goturuyorum (%.0f m).",
+        home_[0], home_[1], altitude_, std::hypot(home_[0] - p_[0], home_[1] - p_[1]));
     } else if (cmd == "home") {
       if (mode_ == Mode::IDLE || mode_ == Mode::LAND || !home_set_) {
         RCLCPP_WARN(get_logger(), "home: once takeoff.");
@@ -1018,6 +1212,8 @@ private:
       }
       route_active_ = false;
       ugv_active_ = false;
+      ev_active_ = false;
+      suru_ev_ = false;
       mode_ = Mode::HOME;
       RCLCPP_INFO(get_logger(), "home: (%.1f, %.1f)'nin ustune, %.0f m'ye donuluyor.", home_[0], home_[1],
         altitude_ + home_climb_ * (id_ - 1));
@@ -1025,11 +1221,13 @@ private:
       publishVehicleCommand(VehicleCommand::VEHICLE_CMD_NAV_LAND, 0.0f);
       route_active_ = false;
       ugv_active_ = false;
+      ev_active_ = false;
       mode_ = Mode::LAND;
       RCLCPP_INFO(get_logger(), "land");
     } else {
-      RCLCPP_WARN(get_logger(), "Bilinmeyen komut '%s'. Gecerli: takeoff, formation, go, ugv [eskort], "
-        "inis <id> <ileri> <sol> [yukseklik], git <id> <x> <y> <z>, shape <ad>, hold, home, land",
+      RCLCPP_WARN(get_logger(), "Bilinmeyen komut '%s'. Gecerli: takeoff [id], formation, go, ugv [eskort], "
+        "inis <id> <ileri> <sol> [yukseklik], git <id> <x> <y> <z>, katil <id>, devral <id>, shape <ad>, hold, "
+        "suru_bekle, home [suru], land",
         msg->data.c_str());
     }
   }
@@ -1070,6 +1268,8 @@ private:
     descended_ = false;
     may_descend_ = true;
     route_active_ = false;
+    ev_active_ = false;
+    suru_ev_ = false;
     ugv_active_ = true;
     is_leader_ = false;
     parents_.clear();
@@ -1145,6 +1345,9 @@ private:
     m.preflight_ok = preflight_ok_;
     m.target_err = target_err_;
     m.leader_id = static_cast<uint8_t>(leader_id_);
+    if (mode_ != Mode::SOLO && mode_ != Mode::RELEASED && !rejoin_pending_) {
+      for (int j : order_) {m.order.push_back(static_cast<uint8_t>(j));}
+    }
     for (int p : parents_) {m.parents.push_back(static_cast<uint8_t>(p));}
     return m;
   }
@@ -1156,8 +1359,10 @@ private:
       engage_requested_ = false;
       if (takeoff_pending_) {
         hover_point_ = {p_[0], p_[1], altitude_};
-        home_ = {p_[0], p_[1], 0.0};
-        home_set_ = true;
+        if (!home_set_) {                              // ev = ilk kalkis (dogus) noktasi; UGV'den yeniden
+          home_ = {p_[0], p_[1], 0.0};                 // kalkista degismez ('home' dogusa doner)
+          home_set_ = true;
+        }
         yaw_ = std::isfinite(local_pos_->heading) ? local_pos_->heading : 0.0f;
         takeoff_pending_ = false;
         RCLCPP_INFO(get_logger(), "Offboard + arm onaylandi: (%.1f, %.1f)'den %.0f m'ye cikiliyor.",
@@ -1266,6 +1471,19 @@ private:
   rclcpp::Subscription<VehicleControlMode>::SharedPtr control_mode_sub_;
   rclcpp::Subscription<VehicleStatus>::SharedPtr vehicle_status_sub_;
   rclcpp::Subscription<rosgraph_msgs::msg::Clock>::SharedPtr clock_sub_;
+  std::chrono::steady_clock::time_point saat_abone_t_;
+
+  void aboneSaat()
+  {
+    clock_sub_.reset();
+    clock_sub_ = create_subscription<rosgraph_msgs::msg::Clock>(
+      "/clock", rclcpp::ClockQoS(),
+      [this](const rosgraph_msgs::msg::Clock::SharedPtr m) {
+        sim_now_ = m->clock.sec + m->clock.nanosec * 1e-9;
+        has_clock_ = true;
+      });
+    saat_abone_t_ = std::chrono::steady_clock::now();
+  }
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr command_sub_;
   std::vector<rclcpp::Subscription<SwarmState>::SharedPtr> peer_subs_;
   rclcpp::TimerBase::SharedPtr timer_;
@@ -1290,6 +1508,8 @@ private:
   Mode mode_{Mode::IDLE};
   Vec3 hover_point_{0, 0, 0}, hold_point_{0, 0, 0};
   Vec3 git_bas_{0, 0, 0};                              // 'git' komutunun basladigi yer (once dikey tirmanis)
+  bool rejoin_pending_{false};                         // 'katil': sira komsudan bekleniyor
+  double rejoin_t_{0.0}, sira_fark_t_{-1.0};           // katil istegi ani; sira liderden farkli olali beri
   bool git_tirmanis_{false};
   bool holding_{false};
   bool cbf_active_{false};
@@ -1315,6 +1535,8 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr ugv_odom_sub_;
   bool ugv_active_{false}, has_ugv_{false}, descended_{false}, follower_hold_alt_{true};
   bool ugv_mode_{false}, may_descend_{false};
+  bool ev_active_{false}, suru_ev_{false};        // 'home suru': lider suruyu eve goturuyor
+  double ev_last_t_{0.0};
   std::vector<int> order_;                             // slot sirasi: [0] lider
   std::string graph_kind_{"wing"};
   Vec3 ugv_pos_{0, 0, 0}, carrot_{0, 0, 0}, cdot_{0, 0, 0};
@@ -1326,8 +1548,33 @@ private:
   std::vector<engel::Olcum> olcum_;
   engel::Ayar engel_ayar_;
   std::vector<rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr> range_subs_;
-  double obstacle_dist_{2.0}, obstacle_climb_{1.2};
+  double obstacle_dist_{3.0}, obstacle_climb_{1.2};
   bool obstacle_{false};
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr engel_pub_;
+  double engel_rapor_t_{-1.0};
+
+  // /uav_<id>/engel: neden alcalmiyor, engel nerede, ne yapiyor, ne zaman devam eder (insan icin)
+  void publishEngelRaporu(const engel::Durum & ed, bool engel_var)
+  {
+    std::string baslik, yapilan, devam;
+    if (ed.yatay) {
+      baslik = "ENGELE DOGRU GITMIYOR";
+      yapilan = "Engele dogru hizini kesti ve 1 m/s ile yukseliyor; hedefine engelin yanindan devam ediyor.";
+      devam = "Engel uzaklasinca hedefine yonelir ve alcalmaya devam eder.";
+    } else if (ed.asagi) {
+      baslik = "ALCALMIYOR";
+      yapilan = ed.asagi_yakin ?
+        "Engele 2 m'den fazla yaklasmamak icin 0.5 m/s ile yukseliyor; hedefine yatayda devam ediyor." :
+        "Alcalmayi durdurdu; hedefine yatayda gitmeye devam ediyor.";
+      devam = "Engelin ustunden gecince (altinda 3 m bosluk olunca) alcalma kendiliginden devam eder.";
+    }
+    const std::array<double, 3> p{p_[0], p_[1], p_[2]};
+    const double psi = local_pos_ && std::isfinite(local_pos_->heading) ? M_PI / 2.0 - local_pos_->heading : 0.0;
+    std_msgs::msg::String m;
+    m.data = engel::raporJson(sim_now_, "inise alcalma (formation_agent)", p, p_[2] - ugv_pos_[2],
+      engel_var ? engel::engelNesneleri(ed, p, psi) : std::string(), baslik, yapilan, devam);
+    engel_pub_->publish(m);
+  }
 
   // engel durumu: drone ortak ENU'da (p_, v_), zemin = UGV'nin yuksekligi, suru drone'lari ayiklanir
   engel::Durum obstacleState() const

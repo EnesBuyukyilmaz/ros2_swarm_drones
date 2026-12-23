@@ -61,7 +61,7 @@ for pose in "${POSES[@]}"; do
         cd "$wd" || exit 1
         PX4_SYS_AUTOSTART=4001 PX4_SIM_MODEL=gz_$MODEL PX4_GZ_WORLD=$WORLD PX4_GZ_STANDALONE=1 \
         PX4_GZ_NO_FOLLOW=1 PX4_UXRCE_DDS_NS=$ns PX4_GZ_MODEL_POSE="$full" \
-        PX4_PARAM_EKF2_DECL_TYPE=0 \
+        PX4_PARAM_EKF2_DECL_TYPE=0 PX4_PARAM_CBRK_SUPPLY_CHK=894281 PX4_PARAM_EKF2_GPS_CHECK=1567 \
             exec "$BUILD/bin/px4" -i $i -d "$BUILD/etc" >out.log 2>&1
     ) &
     PIDS+=($!)

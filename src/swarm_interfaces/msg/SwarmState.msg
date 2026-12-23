@@ -28,3 +28,4 @@ bool preflight_ok               # PX4 on-ucus kontrolleri gecti (arm edilebilir)
 float64 target_err              # hedefine uzaklik [m]: takipci slotuna, lider rotaya, HOME'da evine
 uint8 leader_id                 # bu drone'a gore suru lideri (lider secimiyle degisir)
 uint8[] parents                 # formasyon icin dinledigi komsular
+uint8[] order                   # formasyon sirasi (ilk eleman lider); suruye yeniden katilan drone buradan ogrenir
